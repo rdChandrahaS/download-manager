@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "DM-Core Runtime Media & File Catcher",
+  "version": "0.2.0",
+  "description": "IDM-style runtime video, audio, and custom file-extension catcher for YouTube, Instagram, Bilibili, and any website.",
+  "permissions": [
+    "webRequest",
+    "cookies",
+    "downloads",
+    "nativeMessaging",
+    "tabs",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_title": "DM-Core Settings",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["page_hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

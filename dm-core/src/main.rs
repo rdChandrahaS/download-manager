@@ -1,0 +1,395 @@
+mod daemon;
+mod db;
+mod engine;
+mod ipc;
+mod limiter;
+mod manager;
+mod models;
+mod muxer;
+mod storage;
+
+use anyhow::{anyhow, Context, Result};
+use clap::{Parser, Subcommand};
+use engine::format_bytes;
+use ipc::{default_socket_path, RpcRequest, RpcResponse};
+use models::{DownloadStatus, SegmentState, TaskProgress};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+#[derive(Parser)]
+#[command(name = "dm-core", about = "IDM-Class Linux Download Manager Daemon & CLI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run the background download daemon
+    Daemon {
+        /// Force IPv4 for all outbound connections
+        #[arg(short = '4', long)]
+        ipv4: bool,
+        /// Initial global speed limit in KB/s (0 = unlimited)
+        #[arg(short = 'l', long, default_value_t = 0)]
+        limit: u64,
+    },
+    /// Send a new download to the running daemon
+    Add {
+        url: String,
+        /// Output path (defaults to ~/Downloads/<filename>)
+        #[arg(short, long)]
+        output: Option<String>,
+        #[arg(short = 'c', long, default_value_t = 8)]
+        connections: usize,
+        #[arg(short = 'l', long, default_value_t = 0)]
+        limit: u64,
+        /// Referer URL (saved for expired-link refresh)
+        #[arg(long)]
+        referer: Option<String>,
+        /// Extra HTTP header, e.g. -H "Cookie: sid=abc"
+        #[arg(short = 'H', long = "header")]
+        headers: Vec<String>,
+    },
+    /// Pause an active download
+    Pause { id: i64 },
+    /// Resume a paused or failed download
+    Resume {
+        id: i64,
+        #[arg(short = 'c', long, default_value_t = 8)]
+        connections: usize,
+        #[arg(short = 'l', long)]
+        limit: Option<u64>,
+    },
+    /// Dynamically change speed limit (KB/s, 0 = unlimited)
+    Limit {
+        /// Speed limit in KB/s
+        kbps: u64,
+        /// Apply to a specific task ID (omit for global cap)
+        #[arg(long)]
+        id: Option<i64>,
+    },
+    /// List all tasks in the daemon database
+    List,
+    /// Remove a task from the database (optionally delete file)
+    Remove {
+        id: i64,
+        #[arg(long)]
+        delete_file: bool,
+    },
+    /// Live IDM-style segmented monitor over IPC
+    Watch,
+    /// Auto-register the Native Messaging manifest for Chrome, Brave, Chromium, and Edge
+    InstallBrowser {
+        /// Extension ID copied from chrome://extensions
+        extension_id: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Daemon { ipv4, limit } => {
+            daemon::run_daemon(ipv4, limit).await?;
+        }
+        Commands::Add {
+            url,
+            output,
+            connections,
+            limit,
+            referer,
+            headers,
+        } => {
+            // Convert relative -o paths to absolute paths so daemon saves where you expect
+            let abs_output = match output {
+                Some(p) => {
+                    let pb = PathBuf::from(&p);
+                    if pb.is_absolute() {
+                        Some(p)
+                    } else {
+                        Some(std::env::current_dir()?.join(pb).to_string_lossy().to_string())
+                    }
+                }
+                None => None,
+            };
+
+            let mut header_map = HashMap::new();
+            for h in headers {
+                if let Some((k, v)) = h.split_once(':') {
+                    header_map.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+
+            let resp = send_rpc(&RpcRequest::Add {
+                url,
+                output: abs_output,
+                filename: None,
+                connections,
+                limit_kbps: limit,
+                headers: header_map,
+                referer,
+            })
+            .await?;
+            print_response(resp)?;
+        }
+        Commands::Pause { id } => {
+            print_response(send_rpc(&RpcRequest::Pause { id }).await?)?;
+        }
+        Commands::Resume {
+            id,
+            connections,
+            limit,
+        } => {
+            print_response(
+                send_rpc(&RpcRequest::Resume {
+                    id,
+                    connections,
+                    limit_kbps: limit,
+                })
+                .await?,
+            )?;
+        }
+        Commands::Limit { kbps, id } => {
+            print_response(
+                send_rpc(&RpcRequest::SetLimit {
+                    id,
+                    limit_kbps: kbps,
+                })
+                .await?,
+            )?;
+        }
+        Commands::List => {
+            print_response(send_rpc(&RpcRequest::List).await?)?;
+        }
+        Commands::Remove { id, delete_file } => {
+            print_response(send_rpc(&RpcRequest::Remove { id, delete_file }).await?)?;
+        }
+        Commands::Watch => {
+            watch_stream().await?;
+        }
+        Commands::InstallBrowser { extension_id } => {
+            install_native_host(&extension_id)?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn send_rpc(req: &RpcRequest) -> Result<RpcResponse> {
+    let sock_path = default_socket_path()?;
+    let mut stream = UnixStream::connect(&sock_path).await.with_context(|| {
+        format!(
+            "Cannot connect to dm-core daemon at {}. Start it with: dm-core daemon -4",
+            sock_path.display()
+        )
+    })?;
+
+    let mut payload = serde_json::to_string(req)?;
+    payload.push('\n');
+    stream.write_all(payload.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+async fn watch_stream() -> Result<()> {
+    let sock_path = default_socket_path()?;
+    let mut stream = UnixStream::connect(&sock_path).await.with_context(|| {
+        format!(
+            "Cannot connect to dm-core daemon at {}. Start it with: dm-core daemon -4",
+            sock_path.display()
+        )
+    })?;
+
+    let mut payload = serde_json::to_string(&RpcRequest::Subscribe)?;
+    payload.push('\n');
+    stream.write_all(payload.as_bytes()).await?;
+    stream.flush().await?;
+
+    println!("Connected to dm-core daemon. Waiting for active downloads (Ctrl+C to exit)...");
+
+    let mut reader = BufReader::new(stream);
+    let mut tasks: BTreeMap<i64, TaskProgress> = BTreeMap::new();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            res = reader.read_line(&mut line) => res?,
+        };
+        if n == 0 {
+            println!("Daemon disconnected.");
+            break;
+        }
+        if let Ok(RpcResponse::Progress(p)) = serde_json::from_str(&line) {
+            tasks.insert(p.download_id, p);
+            render_dashboard(&tasks);
+        }
+    }
+
+    Ok(())
+}
+
+fn render_dashboard(tasks: &BTreeMap<i64, TaskProgress>) {
+    print!("\x1B[2J\x1B[H");
+    println!("=== dm-core Live Segmented Monitor (Ctrl+C to detach) ===\n");
+
+    for p in tasks.values() {
+        let total_str = p
+            .total_size
+            .map(format_bytes)
+            .unwrap_or_else(|| "Unknown".into());
+        let pct = p
+            .total_size
+            .map(|t| if t > 0 { (p.downloaded_bytes as f64 / t as f64) * 100.0 } else { 100.0 })
+            .unwrap_or(0.0);
+        let eta = p
+            .eta_secs
+            .map(|s| format!("{}m{:02}s", s / 60, s % 60))
+            .unwrap_or_else(|| "--".into());
+
+        println!(
+            "Task #{:<3} [{}]  {}",
+            p.download_id,
+            p.status.as_str(),
+            p.filepath
+        );
+        println!(
+            "  Progress: {:5.1}% ({} / {}) | Speed: {}/s | Streams: {}/{} (+{}) | ETA: {}",
+            pct,
+            format_bytes(p.downloaded_bytes),
+            total_str,
+            format_bytes(p.speed_bps),
+            p.streaming_conns,
+            p.max_conns,
+            p.connecting_conns,
+            eta
+        );
+
+        // Render IDM-style segmented bar (60 cells across the file)
+        if let Some(total) = p.total_size {
+            if total > 0 && !p.segments.is_empty() {
+                const WIDTH: usize = 60;
+                let mut bar = vec!['.'; WIDTH];
+                for seg in &p.segments {
+                    let s_idx = ((seg.start as f64 / total as f64) * WIDTH as f64) as usize;
+                    let c_idx = ((seg.current as f64 / total as f64) * WIDTH as f64) as usize;
+                    for slot in bar.iter_mut().take(c_idx.min(WIDTH)).skip(s_idx.min(WIDTH)) {
+                        *slot = '#';
+                    }
+                    if matches!(seg.state, SegmentState::Downloading) && c_idx < WIDTH {
+                        bar[c_idx] = '>';
+                    }
+                }
+                let bar_str: String = bar.into_iter().collect();
+                println!("  Segments [{}] ({} splits)", bar_str, p.segments.len());
+            }
+        }
+        println!();
+    }
+}
+
+fn print_response(resp: RpcResponse) -> Result<()> {
+    match resp {
+        RpcResponse::Ok { message } => println!("{}", message),
+        RpcResponse::TaskCreated {
+            id,
+            filepath,
+            total_size,
+            supports_range,
+        } => {
+            println!(
+                "Queued task #{} -> {} | Size: {} | Segmented: {}",
+                id,
+                filepath,
+                total_size
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "Unknown".into()),
+                if supports_range { "Yes" } else { "No" }
+            );
+        }
+        RpcResponse::TaskList { tasks } => {
+            if tasks.is_empty() {
+                println!("No downloads recorded yet.");
+                return Ok(());
+            }
+            println!(
+                "{:<4} {:<12} {:<8} {:<12} {}",
+                "ID", "STATUS", "PROG", "SIZE", "FILE"
+            );
+            println!("{}", "-".repeat(72));
+            for t in tasks {
+                let size_str = t
+                    .total_size
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "Unknown".into());
+                let pct = match (t.total_size, t.status == DownloadStatus::Completed) {
+                    (_, true) => "100.0%".to_string(),
+                    (Some(total), false) if total > 0 => {
+                        format!("{:5.1}%", (t.downloaded_bytes as f64 / total as f64) * 100.0)
+                    }
+                    _ => "--".to_string(),
+                };
+                println!(
+                    "{:<4} {:<12} {:<8} {:<12} {}",
+                    t.id,
+                    t.status.as_str(),
+                    pct,
+                    size_str,
+                    t.filepath
+                );
+            }
+        }
+        RpcResponse::Error { message } => return Err(anyhow!("{}", message)),
+        RpcResponse::Progress(_) => {}
+    }
+    Ok(())
+}
+fn install_native_host(extension_id: &str) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let bridge_path = exe
+        .parent()
+        .ok_or_else(|| anyhow!("Cannot resolve binary directory"))?
+        .join("dm-bridge");
+
+    if !bridge_path.exists() {
+        return Err(anyhow!(
+            "dm-bridge binary not found at {}. Run `cargo build --release` first.",
+            bridge_path.display()
+        ));
+    }
+
+    let manifest = serde_json::json!({
+        "name": "com.dmcore.bridge",
+        "description": "DM-Core Native Messaging Bridge",
+        "path": bridge_path.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{}/", extension_id.trim())]
+    });
+    let json_bytes = serde_json::to_string_pretty(&manifest)?;
+
+    let home = std::env::var("HOME")?;
+    let targets = [
+        ".config/google-chrome/NativeMessagingHosts",
+        ".config/chromium/NativeMessagingHosts",
+        ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+        ".config/microsoft-edge/NativeMessagingHosts",
+    ];
+
+    for rel in targets {
+        let dir = PathBuf::from(&home).join(rel);
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join("com.dmcore.bridge.json");
+        std::fs::write(&file, &json_bytes)?;
+        println!("Installed manifest -> {}", file.display());
+    }
+    Ok(())
+}

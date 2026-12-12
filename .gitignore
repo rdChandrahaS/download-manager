@@ -1,0 +1,21 @@
+# Rust build artifacts and binaries
+/target/
+**/*.rs.bk
+*.pdb
+*.bin
+*.deb
+*.exe
+*.out
+*.dat
+
+# Node / JS / TS dependencies and build outputs
+node_modules/
+dist/
+build/
+.next/
+*.tsbuildinfo
+
+# Environment and OS files
+.env
+.env.local
+.DS_Store
