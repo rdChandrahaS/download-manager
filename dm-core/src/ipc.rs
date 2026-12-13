@@ -1,5 +1,5 @@
 use crate::db::Database;
-use crate::models::{TaskProgress, TaskSummary};
+use crate::models::{GrabbedFile, QueueConfig, QueueState, TaskProgress, TaskSummary};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -60,6 +60,32 @@ pub enum RpcRequest {
         headers: HashMap<String, String>,
         referer: Option<String>,
     },
+    AddBatch {
+        pattern_or_urls: String,
+        connections: usize,
+        start_immediately: bool,
+    },
+    RefreshUrl {
+        id: i64,
+        new_url: String,
+        #[serde(default)]
+        headers: HashMap<String, String>,
+        referer: Option<String>,
+        connections: usize,
+    },
+    GetQueueStatus,
+    SetQueueConfig {
+        config: QueueConfig,
+    },
+    StartQueue,
+    StopQueue,
+    SiteGrab {
+        url: String,
+        max_depth: usize,
+        same_domain: bool,
+        extensions: Vec<String>,
+        max_pages: usize,
+    },
     ResolveMedia {
         url: String,
     },
@@ -101,6 +127,11 @@ pub enum RpcResponse {
     ResolvedMedia {
         title: String,
         items: Vec<ResolvedFormat>,
+    },
+    QueueStatus(QueueState),
+    GrabResult {
+        files: Vec<GrabbedFile>,
+        pages_scanned: usize,
     },
     Progress(TaskProgress),
     Error {

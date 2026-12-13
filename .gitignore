@@ -1,21 +1,63 @@
-# Rust build artifacts and binaries
-/target/
+# --- Rust / Cargo (dm-core & dm-desktop/src-tauri) ---
+**/target/
 **/*.rs.bk
 *.pdb
-*.bin
+
+# --- Tauri & Bundled Sidecar Binaries ---
+dm-desktop/src-tauri/binaries/*
+!dm-desktop/src-tauri/binaries/.gitkeep
+dm-desktop/src-tauri/gen/
+dm-desktop/src-tauri/WixTools/
+
+# --- Installers & Packages ---
 *.deb
+*.rpm
+*.AppImage
+*.msi
 *.exe
-*.out
-*.dat
+*.dmg
+*.app
+*.tar.gz
+*.zip
 
-# Node / JS / TS dependencies and build outputs
-node_modules/
-dist/
-build/
-.next/
-*.tsbuildinfo
+# --- Node / Vite / React (dm-desktop) ---
+**/node_modules/
+**/dist/
+**/dist-ssr/
+**/.vite/
+*.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
 
-# Environment and OS files
-.env
-.env.local
+# --- Python / uv / PyInstaller (dm-extractor) ---
+**/.venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+dm-extractor/build/
+dm-extractor/dist/
+dm-extractor/*.spec
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# --- Runtime State, Databases & Partial Downloads ---
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.part
+*.sock
+.dm_*
+
+# --- OS & Editor Files ---
 .DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

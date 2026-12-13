@@ -1,4 +1,5 @@
 use crate::db::Database;
+use crate::tools::grabber;
 use crate::ipc::{default_socket_path, RpcRequest, RpcResponse};
 use crate::manager::DownloadManager;
 use anyhow::Result;
@@ -10,6 +11,7 @@ use tokio::signal::unix::{signal, SignalKind};
 pub async fn run_daemon(force_ipv4: bool, global_limit_kbps: u64) -> Result<()> {
     let db = Database::open_default()?;
     let manager = DownloadManager::new(db, force_ipv4, global_limit_kbps)?;
+    manager.start_scheduler_loop();
 
     let sock_path = default_socket_path()?;
     if sock_path.exists() {
@@ -118,6 +120,106 @@ async fn handle_client(stream: UnixStream, manager: DownloadManager) -> Result<(
                 message: format!("{:#}", e),
             },
         },
+        RpcRequest::AddMuxed {
+            video_url,
+            audio_url,
+            filename,
+            connections,
+            headers,
+            referer,
+        } => match manager
+            .add_muxed(video_url, audio_url, filename, connections, headers, referer)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        RpcRequest::AddHls {
+            url,
+            filename,
+            headers,
+            referer,
+        } => match manager.add_hls(url, filename, headers, referer).await {
+            Ok(r) => r,
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        RpcRequest::AddBatch {
+            pattern_or_urls,
+            connections,
+            start_immediately,
+        } => match manager
+            .add_batch(pattern_or_urls, connections, start_immediately)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        RpcRequest::RefreshUrl {
+            id,
+            new_url,
+            headers,
+            referer,
+            connections,
+        } => match manager
+            .refresh_url(id, new_url, headers, referer, connections)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        RpcRequest::GetQueueStatus => match manager.get_queue_status().await {
+            Ok(r) => r,
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        RpcRequest::SetQueueConfig { config } => match manager.set_queue_config(config).await {
+            Ok(r) => r,
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        RpcRequest::StartQueue => match manager.start_queue().await {
+            Ok(r) => r,
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        RpcRequest::StopQueue => match manager.stop_queue().await {
+            Ok(r) => r,
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        RpcRequest::SiteGrab {
+            url,
+            max_depth,
+            same_domain,
+            extensions,
+            max_pages,
+        } => match grabber::crawl_site(&url, max_depth, same_domain, &extensions, max_pages).await {
+            Ok((files, pages_scanned)) => RpcResponse::GrabResult {
+                files,
+                pages_scanned,
+            },
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        RpcRequest::ResolveMedia { url } => match crate::muxer::resolve_media(&url).await {
+            Ok((title, items)) => RpcResponse::ResolvedMedia { title, items },
+            Err(e) => RpcResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
         RpcRequest::Pause { id } => match manager.pause(id).await {
             Ok(r) => r,
             Err(e) => RpcResponse::Error {
@@ -153,39 +255,6 @@ async fn handle_client(stream: UnixStream, manager: DownloadManager) -> Result<(
             },
         },
         RpcRequest::Subscribe => unreachable!(),
-        RpcRequest::AddMuxed {
-            video_url,
-            audio_url,
-            filename,
-            connections,
-            headers,
-            referer,
-        } => match manager
-            .add_muxed(video_url, audio_url, filename, connections, headers, referer)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::AddHls {
-            url,
-            filename,
-            headers,
-            referer,
-        } => match manager.add_hls(url, filename, headers, referer).await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::ResolveMedia { url } => match crate::muxer::resolve_media(&url).await {
-            Ok((title, items)) => RpcResponse::ResolvedMedia { title, items },
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
     };
 
     send_json(&mut write_half, &resp).await?;

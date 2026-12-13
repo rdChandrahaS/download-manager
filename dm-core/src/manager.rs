@@ -1,14 +1,21 @@
 use crate::db::Database;
 use crate::engine::DownloadEngine;
+use crate::tools::batch;
 use crate::ipc::RpcResponse;
 use crate::limiter::RateLimiter;
-use crate::models::{DownloadStatus, SegmentSnapshot, TaskProgress, TaskSummary};
+use crate::models::{
+    DownloadStatus, PowerAction, QueueConfig, QueueState, SegmentSnapshot, TaskProgress,
+    TaskSummary,
+};
 use crate::muxer;
 use crate::storage::DiskWriter;
 use anyhow::{anyhow, Result};
+use chrono::Local;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +32,9 @@ pub struct DownloadManager {
     global_limiter: RateLimiter,
     active: Arc<Mutex<HashMap<i64, ActiveTask>>>,
     progress_tx: broadcast::Sender<TaskProgress>,
+    queue_cfg: Arc<Mutex<QueueConfig>>,
+    queue_running: Arc<AtomicBool>,
+    queue_did_work: Arc<AtomicBool>,
 }
 
 impl DownloadManager {
@@ -41,6 +51,9 @@ impl DownloadManager {
             global_limiter: RateLimiter::new(global_limit_kbps * 1024),
             active: Arc::new(Mutex::new(HashMap::new())),
             progress_tx,
+            queue_cfg: Arc::new(Mutex::new(QueueConfig::default())),
+            queue_running: Arc::new(AtomicBool::new(false)),
+            queue_did_work: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -50,7 +63,37 @@ impl DownloadManager {
         Ok(dir)
     }
 
-    /// Sweeps orphaned .part rows & files while preserving temp tracks of PAUSED muxed tasks.
+    fn downloads_dir() -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let dl_dir = PathBuf::from(home).join("Downloads");
+        let _ = std::fs::create_dir_all(&dl_dir);
+        dl_dir
+    }
+
+    /// Avoids overwriting existing files by appending (1), (2), ... like IDM.
+    fn unique_filepath(dir: &Path, filename: &str) -> PathBuf {
+        let candidate = dir.join(filename);
+        if !candidate.exists() {
+            return candidate;
+        }
+        let stem = candidate
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download");
+        let ext = candidate.extension().and_then(|e| e.to_str());
+        for i in 1..1000u32 {
+            let alt_name = match ext {
+                Some(e) => format!("{} ({}).{}", stem, i, e),
+                None => format!("{} ({})", stem, i),
+            };
+            let alt = dir.join(alt_name);
+            if !alt.exists() {
+                return alt;
+            }
+        }
+        candidate
+    }
+
     fn cleanup_orphaned_parts(db: &Database) {
         if let Ok(orphans) = db.list_orphan_temp_rows() {
             for (id, path) in orphans {
@@ -75,6 +118,309 @@ impl DownloadManager {
         }
     }
 
+    /// Background IDM Queue Scheduler: checks HH:MM windows, fills concurrent slots,
+    /// and executes Suspend/PowerOff on queue completion.
+    pub fn start_scheduler_loop(&self) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let mut last_start_minute = String::new();
+            let mut last_stop_minute = String::new();
+
+            loop {
+                ticker.tick().await;
+
+                let now = Local::now();
+                let hhmm = now.format("%H:%M").to_string();
+                let stamp = now.format("%Y-%m-%d %H:%M").to_string();
+                let cfg = mgr.queue_cfg.lock().await.clone();
+
+                // 1. Check scheduled Start Time
+                if let Some(ref st) = cfg.start_time {
+                    if st.trim() == hhmm && last_start_minute != stamp {
+                        last_start_minute = stamp.clone();
+                        if mgr.db.count_queued().unwrap_or(0) > 0 {
+                            println!("[Scheduler] Auto-starting queue at {}", hhmm);
+                            mgr.queue_running.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+
+                // 2. Check scheduled Stop Time
+                if let Some(ref et) = cfg.stop_time {
+                    if et.trim() == hhmm && last_stop_minute != stamp {
+                        last_stop_minute = stamp.clone();
+                        println!("[Scheduler] Auto-stopping queue at {}", hhmm);
+                        let _ = mgr.stop_queue().await;
+                        continue;
+                    }
+                }
+
+                if !mgr.queue_running.load(Ordering::SeqCst) {
+                    continue;
+                }
+
+                let active_count = mgr.active.lock().await.len();
+                let max_conc = cfg.max_concurrent.max(1);
+
+                if active_count < max_conc {
+                    let slots = max_conc - active_count;
+                    let queued_ids = mgr.db.list_queued_ids(slots).unwrap_or_default();
+                    for qid in queued_ids {
+                        mgr.queue_did_work.store(true, Ordering::SeqCst);
+                        let m = mgr.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = m.start_queued_task(qid, 8).await {
+                                eprintln!("[Scheduler] Queued task #{} failed: {:#}", qid, e);
+                            }
+                        });
+                    }
+                }
+
+                // 3. Detect full queue completion -> trigger power action once
+                let now_active = mgr.active.lock().await.len();
+                let now_queued = mgr.db.count_queued().unwrap_or(0);
+                if now_active == 0 && now_queued == 0 {
+                    mgr.queue_running.store(false, Ordering::SeqCst);
+                    if mgr.queue_did_work.swap(false, Ordering::SeqCst) {
+                        println!("[Scheduler] Queue finished.");
+                        execute_power_action(cfg.power_action);
+                    }
+                }
+            }
+        });
+    }
+
+    async fn start_queued_task(&self, id: i64, connections: usize) -> Result<()> {
+        {
+            let active = self.active.lock().await;
+            if active.contains_key(&id) {
+                return Ok(());
+            }
+        }
+
+        let task = self.db.get_download(id)?;
+        if task.status != DownloadStatus::Queued {
+            return Ok(());
+        }
+
+        // Deferred probe for batch / grabber items that haven't been probed yet
+        let segs = self.db.get_segments(id)?;
+        if segs.is_empty() && task.total_size.is_none() {
+            let headers: HashMap<String, String> = task
+                .headers_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+
+            match self.engine.probe(&task.url, &headers, task.referer.as_deref()).await {
+                Ok(info) => {
+                    let dl_dir = Self::downloads_dir();
+                    let safe = muxer::sanitize_keep_ext(&info.filename);
+                    let final_path = Self::unique_filepath(&dl_dir, &safe);
+                    let final_str = final_path.to_string_lossy().to_string();
+
+                    self.db.update_probed_metadata(
+                        id,
+                        &info.final_url,
+                        &final_str,
+                        info.total_size,
+                        info.supports_range,
+                        info.etag.as_deref(),
+                    )?;
+
+                    if info.supports_range {
+                        let total = info.total_size.unwrap_or(0);
+                        if total == 0 {
+                            DiskWriter::open_or_create(&final_str, Some(0))?;
+                            self.db.set_status(id, DownloadStatus::Completed)?;
+                            return Ok(());
+                        }
+                        self.db.insert_segment(id, 0, 0, total - 1)?;
+                    }
+                }
+                Err(e) => {
+                    self.db.set_status(id, DownloadStatus::Failed)?;
+                    return Err(e);
+                }
+            }
+        }
+
+        self.db.set_status(id, DownloadStatus::Downloading)?;
+        let _ = self.spawn_single_task(id, connections.max(1), 0).await?;
+        Ok(())
+    }
+
+    pub async fn get_queue_status(&self) -> Result<RpcResponse> {
+        let cfg = self.queue_cfg.lock().await.clone();
+        let active_count = self.active.lock().await.len();
+        let queued_count = self.db.count_queued()?;
+        Ok(RpcResponse::QueueStatus(QueueState {
+            running: self.queue_running.load(Ordering::SeqCst),
+            queued_count,
+            active_count,
+            config: cfg,
+        }))
+    }
+
+    pub async fn set_queue_config(&self, mut config: QueueConfig) -> Result<RpcResponse> {
+        config.max_concurrent = config.max_concurrent.clamp(1, 10);
+        config.start_time = config.start_time.filter(|s| !s.trim().is_empty());
+        config.stop_time = config.stop_time.filter(|s| !s.trim().is_empty());
+        *self.queue_cfg.lock().await = config;
+        self.get_queue_status().await
+    }
+
+    pub async fn start_queue(&self) -> Result<RpcResponse> {
+        self.queue_running.store(true, Ordering::SeqCst);
+        self.get_queue_status().await
+    }
+
+    pub async fn stop_queue(&self) -> Result<RpcResponse> {
+        self.queue_running.store(false, Ordering::SeqCst);
+        self.queue_did_work.store(false, Ordering::SeqCst);
+        let active = self.active.lock().await;
+        for h in active.values() {
+            h.cancel.cancel();
+        }
+        drop(active);
+        self.get_queue_status().await
+    }
+
+    /// Expands IDM wildcard patterns or multi-line URL lists into QUEUED tasks immediately.
+    pub async fn add_batch(
+        &self,
+        pattern_or_urls: String,
+        _connections: usize,
+        start_immediately: bool,
+    ) -> Result<RpcResponse> {
+        let urls = batch::expand_batch_pattern(&pattern_or_urls);
+        if urls.is_empty() {
+            return Err(anyhow!("No valid http/https URLs found in batch input"));
+        }
+
+        let dl_dir = Self::downloads_dir();
+        let mut count = 0usize;
+
+        for url in urls {
+            let guess = url
+                .split('?')
+                .next()
+                .and_then(|base| base.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("batch_file.bin");
+            let safe = muxer::sanitize_keep_ext(guess);
+            let placeholder = dl_dir.join(safe).to_string_lossy().to_string();
+
+            let id = self.db.create_download(
+                &url,
+                &placeholder,
+                None,
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )?;
+            self.db.set_status(id, DownloadStatus::Queued)?;
+            count += 1;
+        }
+
+        if start_immediately {
+            self.queue_running.store(true, Ordering::SeqCst);
+        }
+
+        Ok(RpcResponse::Ok {
+            message: if start_immediately {
+                format!("Added {} files to queue and started scheduler", count)
+            } else {
+                format!("Added {} files to queue (click Start Queue when ready)", count)
+            },
+        })
+    }
+
+    /// Refreshes an expired CDN URL for a paused/failed task without losing partial bytes.
+    pub async fn refresh_url(
+        &self,
+        id: i64,
+        new_url: String,
+        headers: HashMap<String, String>,
+        referer: Option<String>,
+        connections: usize,
+    ) -> Result<RpcResponse> {
+        {
+            let active = self.active.lock().await;
+            if active.contains_key(&id) {
+                return Err(anyhow!("Pause task #{} before refreshing its address", id));
+            }
+        }
+
+        let task = self.db.get_download(id)?;
+        if task.status == DownloadStatus::Completed {
+            return Err(anyhow!("Task #{} is already completed", id));
+        }
+        if !self.db.get_children(id)?.is_empty() {
+            return Err(anyhow!(
+                "Task #{} is a muxed DASH stream; re-capture it from the browser button",
+                id
+            ));
+        }
+
+        let effective_ref = referer.or(task.referer.clone());
+        let effective_headers: HashMap<String, String> = if headers.is_empty() {
+            task.headers_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default()
+        } else {
+            headers
+        };
+
+        let info = self
+            .engine
+            .probe(&new_url, &effective_headers, effective_ref.as_deref())
+            .await?;
+
+        if let (Some(old_sz), Some(new_sz)) = (task.total_size, info.total_size) {
+            if old_sz != new_sz {
+                return Err(anyhow!(
+                    "Size mismatch: partial file is {} bytes, new link is {} bytes (aborted to prevent corruption)",
+                    old_sz,
+                    new_sz
+                ));
+            }
+        }
+
+        let headers_json = if effective_headers.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&effective_headers)?)
+        };
+
+        self.db.update_refresh_link(
+            id,
+            &info.final_url,
+            headers_json.as_deref(),
+            effective_ref.as_deref(),
+        )?;
+
+        // Ensure a segment exists if the previous attempt failed before creating one
+        if info.supports_range && self.db.get_segments(id)?.is_empty() {
+            if let Some(total) = info.total_size.filter(|&n| n > 0) {
+                self.db.update_total_size(id, Some(total))?;
+                self.db.insert_segment(id, 0, 0, total - 1)?;
+            }
+        }
+
+        self.db.set_status(id, DownloadStatus::Downloading)?;
+        let _ = self.spawn_single_task(id, connections.max(1), 0).await?;
+
+        Ok(RpcResponse::Ok {
+            message: format!("Link refreshed — resuming task #{} from saved offsets", id),
+        })
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<TaskProgress> {
         self.progress_tx.subscribe()
     }
@@ -95,14 +441,14 @@ impl DownloadManager {
         let filepath = match output {
             Some(path) => path,
             None => {
-                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-                let dl_dir = PathBuf::from(home).join("Downloads");
-                let _ = std::fs::create_dir_all(&dl_dir);
+                let dl_dir = Self::downloads_dir();
                 let chosen_name = filename
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| muxer::sanitize_keep_ext(&s))
-                    .unwrap_or(info.filename);
-                dl_dir.join(chosen_name).to_string_lossy().to_string()
+                    .unwrap_or_else(|| muxer::sanitize_keep_ext(&info.filename));
+                Self::unique_filepath(&dl_dir, &chosen_name)
+                    .to_string_lossy()
+                    .to_string()
             }
         };
 
@@ -151,8 +497,6 @@ impl DownloadManager {
         })
     }
 
-    /// Creates ONE visible main task in SQLite/GUI and downloads hidden video+audio .part tracks
-    /// in ~/.local/share/idm-core/tmp/, streaming combined progress under the main file's ID.
     pub async fn add_muxed(
         &self,
         video_url: String,
@@ -162,9 +506,7 @@ impl DownloadManager {
         headers: HashMap<String, String>,
         referer: Option<String>,
     ) -> Result<RpcResponse> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let dl_dir = PathBuf::from(home).join("Downloads");
-        let _ = std::fs::create_dir_all(&dl_dir);
+        let dl_dir = Self::downloads_dir();
         let tmp_dir = Self::temp_dir()?;
 
         let safe_base = muxer::sanitize_keep_ext(&filename);
@@ -173,9 +515,8 @@ impl DownloadManager {
         } else {
             format!("{}.mp4", safe_base)
         };
-        let final_path = dl_dir.join(&safe_name);
+        let final_path = Self::unique_filepath(&dl_dir, &safe_name);
 
-        // Probe both video and audio streams in parallel
         let (v_info, a_info) = tokio::try_join!(
             self.engine.probe(&video_url, &headers, referer.as_deref()),
             self.engine.probe(&audio_url, &headers, referer.as_deref())
@@ -195,7 +536,6 @@ impl DownloadManager {
             Some(serde_json::to_string(&headers)?)
         };
 
-        // 1. Create the single visible main file record
         let main_id = self.db.create_download(
             referer.as_deref().unwrap_or(&v_info.final_url),
             &final_path.to_string_lossy(),
@@ -215,7 +555,6 @@ impl DownloadManager {
         let v_path = tmp_dir.join(format!(".dm_v_{}.part", stamp));
         let a_path = tmp_dir.join(format!(".dm_a_{}.part", stamp));
 
-        // 2. Create hidden child track records linked to main_id
         let v_id = self.db.create_download(
             &v_info.final_url,
             &v_path.to_string_lossy(),
@@ -342,7 +681,6 @@ impl DownloadManager {
             None
         };
 
-        // Drop original sender so child_rx closes automatically once both workers finish
         drop(child_tx);
 
         let db = self.db.clone();
@@ -366,7 +704,6 @@ impl DownloadManager {
             let mut last_v: Option<TaskProgress> = None;
             let mut last_a: Option<TaskProgress> = None;
 
-            // Emit initial visible frame right away
             let init_total = v_known_total + a_known_total;
             let _ = event_tx.send(TaskProgress {
                 download_id: main_id,
@@ -416,7 +753,6 @@ impl DownloadManager {
                             None
                         };
 
-                        // Combine video segments + offset audio segments onto one unified bar
                         let mut segments: Vec<SegmentSnapshot> = last_v
                             .as_ref()
                             .map(|x| x.segments.clone())
@@ -463,9 +799,10 @@ impl DownloadManager {
                 let _ = h.await;
             }
 
-            // If user paused, keep hidden .part tracks & offsets for seamless Resume
             if cancel.is_cancelled() {
-                let combined_done = db.get_downloaded_bytes(main_id).unwrap_or(v_done_bytes + a_done_bytes);
+                let combined_done = db
+                    .get_downloaded_bytes(main_id)
+                    .unwrap_or(v_done_bytes + a_done_bytes);
                 let combined_total = v_known_total + a_known_total;
                 let _ = db.set_status(main_id, DownloadStatus::Paused);
                 let _ = event_tx.send(TaskProgress {
@@ -473,7 +810,11 @@ impl DownloadManager {
                     filepath: final_path_str,
                     status: DownloadStatus::Paused,
                     downloaded_bytes: combined_done,
-                    total_size: if combined_total > 0 { Some(combined_total) } else { None },
+                    total_size: if combined_total > 0 {
+                        Some(combined_total)
+                    } else {
+                        None
+                    },
                     speed_bps: 0,
                     eta_secs: None,
                     streaming_conns: 0,
@@ -511,14 +852,8 @@ impl DownloadManager {
                     }
                     Err(e) => eprintln!("FFmpeg mux failed for task #{}: {:#}", main_id, e),
                 }
-            } else {
-                eprintln!(
-                    "Mux skipped for task #{}: v_ok={} ({}B), a_ok={} ({}B)",
-                    main_id, v_ok, v_bytes, a_ok, a_bytes
-                );
             }
 
-            // Always remove hidden .part files & child DB rows after merge or failure
             let _ = std::fs::remove_file(&v_path);
             let _ = std::fs::remove_file(&a_path);
             let _ = db.delete_download(v_id);
@@ -553,12 +888,9 @@ impl DownloadManager {
         headers: HashMap<String, String>,
         referer: Option<String>,
     ) -> Result<RpcResponse> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let dl_dir = PathBuf::from(home).join("Downloads");
-        let _ = std::fs::create_dir_all(&dl_dir);
-
+        let dl_dir = Self::downloads_dir();
         let safe_name = muxer::sanitize_filename(&filename, "mp4");
-        let final_path = dl_dir.join(&safe_name);
+        let final_path = Self::unique_filepath(&dl_dir, &safe_name);
         let task_id = self.db.create_download(
             &url,
             &final_path.to_string_lossy(),
@@ -628,8 +960,13 @@ impl DownloadManager {
         if task.status == DownloadStatus::Completed {
             return Err(anyhow!("Task #{} is already completed", id));
         }
+        if task.status == DownloadStatus::Queued {
+            self.start_queued_task(id, connections.max(1)).await?;
+            return Ok(RpcResponse::Ok {
+                message: format!("Started queued task #{}", id),
+            });
+        }
 
-        // Check if this is a paused muxed parent task with hidden child tracks
         let children = self.db.get_children(id)?;
         if children.len() == 2 {
             let v_child = children
@@ -730,6 +1067,7 @@ impl DownloadManager {
                 downloaded_bytes: downloaded,
                 supports_range: t.supports_range,
                 etag: t.etag,
+                referer: t.referer,
                 status: t.status,
             });
         }
@@ -746,15 +1084,10 @@ impl DownloadManager {
         };
 
         if let Some(mut rx) = maybe_done {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                rx.wait_for(|&done| done),
-            )
-            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&done| done)).await;
         }
 
         let (main_path, child_paths) = self.db.delete_download(id)?;
-        // Always clean up hidden temp .part files
         for p in child_paths {
             let _ = std::fs::remove_file(p);
         }
@@ -770,6 +1103,7 @@ impl DownloadManager {
     }
 
     pub async fn shutdown_all(&self) {
+        self.queue_running.store(false, Ordering::SeqCst);
         let handles: Vec<watch::Receiver<bool>> = {
             let active = self.active.lock().await;
             active
@@ -782,11 +1116,7 @@ impl DownloadManager {
         };
 
         for mut rx in handles {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                rx.wait_for(|&done| done),
-            )
-            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&done| done)).await;
         }
     }
 
@@ -830,4 +1160,22 @@ impl DownloadManager {
 
         Ok(done_rx)
     }
+}
+
+fn execute_power_action(action: PowerAction) {
+    #[cfg(target_os = "linux")]
+    match action {
+        PowerAction::None => {}
+        PowerAction::Suspend => {
+            println!("[Scheduler] Triggering system suspend via systemd-logind...");
+            let _ = std::process::Command::new("systemctl").arg("suspend").spawn();
+        }
+        PowerAction::PowerOff => {
+            println!("[Scheduler] Triggering system poweroff via systemd-logind...");
+            let _ = std::process::Command::new("systemctl").arg("poweroff").spawn();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = action;
 }

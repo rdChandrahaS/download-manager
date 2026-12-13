@@ -558,3 +558,87 @@ body,
   color: var(--text) !important;
   cursor: pointer;
 }
+/* Power Features UI */
+.v-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  margin: 0 2px;
+}
+.btn.active-btn {
+  border-color: #38bdf8;
+  color: #38bdf8;
+}
+.mini-badge {
+  background: var(--accent);
+  color: #fff;
+  border-radius: 9px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 700;
+}
+.pill-queued {
+  background: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+}
+.status-queued {
+  background: #64748b;
+}
+.queue-pill-live {
+  color: #38bdf8;
+  font-weight: 600;
+}
+.modal-wide {
+  width: 520px;
+}
+.modal-xl {
+  width: 620px;
+}
+.modal textarea,
+.modal select {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-family: inherit;
+  outline: none;
+  resize: vertical;
+}
+.modal textarea:focus,
+.modal select:focus {
+  border-color: var(--accent);
+}
+.truncate-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 350px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.grab-list {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.grab-row {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px !important;
+  padding: 4px 6px;
+  border-radius: 4px;
+  color: var(--text) !important;
+  cursor: pointer;
+}
+.grab-row:hover {
+  background: var(--panel-alt);
+}

@@ -1,6 +1,7 @@
 mod daemon;
 mod db;
 mod engine;
+mod tools;
 mod ipc;
 mod limiter;
 mod manager;
@@ -27,35 +28,33 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the background download daemon
     Daemon {
-        /// Force IPv4 for all outbound connections
         #[arg(short = '4', long)]
         ipv4: bool,
-        /// Initial global speed limit in KB/s (0 = unlimited)
         #[arg(short = 'l', long, default_value_t = 0)]
         limit: u64,
     },
-    /// Send a new download to the running daemon
     Add {
         url: String,
-        /// Output path (defaults to ~/Downloads/<filename>)
         #[arg(short, long)]
         output: Option<String>,
         #[arg(short = 'c', long, default_value_t = 8)]
         connections: usize,
         #[arg(short = 'l', long, default_value_t = 0)]
         limit: u64,
-        /// Referer URL (saved for expired-link refresh)
         #[arg(long)]
         referer: Option<String>,
-        /// Extra HTTP header, e.g. -H "Cookie: sid=abc"
         #[arg(short = 'H', long = "header")]
         headers: Vec<String>,
     },
-    /// Pause an active download
+    Batch {
+        pattern: String,
+        #[arg(short = 'c', long, default_value_t = 8)]
+        connections: usize,
+        #[arg(long)]
+        start: bool,
+    },
     Pause { id: i64 },
-    /// Resume a paused or failed download
     Resume {
         id: i64,
         #[arg(short = 'c', long, default_value_t = 8)]
@@ -63,27 +62,19 @@ enum Commands {
         #[arg(short = 'l', long)]
         limit: Option<u64>,
     },
-    /// Dynamically change speed limit (KB/s, 0 = unlimited)
     Limit {
-        /// Speed limit in KB/s
         kbps: u64,
-        /// Apply to a specific task ID (omit for global cap)
         #[arg(long)]
         id: Option<i64>,
     },
-    /// List all tasks in the daemon database
     List,
-    /// Remove a task from the database (optionally delete file)
     Remove {
         id: i64,
         #[arg(long)]
         delete_file: bool,
     },
-    /// Live IDM-style segmented monitor over IPC
     Watch,
-    /// Auto-register the Native Messaging manifest for Chrome, Brave, Chromium, and Edge
     InstallBrowser {
-        /// Extension ID copied from chrome://extensions
         extension_id: String,
     },
 }
@@ -104,7 +95,6 @@ async fn main() -> Result<()> {
             referer,
             headers,
         } => {
-            // Convert relative -o paths to absolute paths so daemon saves where you expect
             let abs_output = match output {
                 Some(p) => {
                     let pb = PathBuf::from(&p);
@@ -132,6 +122,19 @@ async fn main() -> Result<()> {
                 limit_kbps: limit,
                 headers: header_map,
                 referer,
+            })
+            .await?;
+            print_response(resp)?;
+        }
+        Commands::Batch {
+            pattern,
+            connections,
+            start,
+        } => {
+            let resp = send_rpc(&RpcRequest::AddBatch {
+                pattern_or_urls: pattern,
+                connections,
+                start_immediately: start,
             })
             .await?;
             print_response(resp)?;
@@ -249,7 +252,13 @@ fn render_dashboard(tasks: &BTreeMap<i64, TaskProgress>) {
             .unwrap_or_else(|| "Unknown".into());
         let pct = p
             .total_size
-            .map(|t| if t > 0 { (p.downloaded_bytes as f64 / t as f64) * 100.0 } else { 100.0 })
+            .map(|t| {
+                if t > 0 {
+                    (p.downloaded_bytes as f64 / t as f64) * 100.0
+                } else {
+                    100.0
+                }
+            })
             .unwrap_or(0.0);
         let eta = p
             .eta_secs
@@ -274,7 +283,6 @@ fn render_dashboard(tasks: &BTreeMap<i64, TaskProgress>) {
             eta
         );
 
-        // Render IDM-style segmented bar (60 cells across the file)
         if let Some(total) = p.total_size {
             if total > 0 && !p.segments.is_empty() {
                 const WIDTH: usize = 60;
@@ -348,11 +356,27 @@ fn print_response(resp: RpcResponse) -> Result<()> {
                 );
             }
         }
+        RpcResponse::QueueStatus(qs) => {
+            println!(
+                "Queue: {} | Active: {} | Queued: {} | Max Concurrent: {}",
+                if qs.running { "RUNNING" } else { "STOPPED" },
+                qs.active_count,
+                qs.queued_count,
+                qs.config.max_concurrent
+            );
+        }
+        RpcResponse::GrabResult {
+            files,
+            pages_scanned,
+        } => {
+            println!("Found {} files across {} pages", files.len(), pages_scanned);
+        }
         RpcResponse::Error { message } => return Err(anyhow!("{}", message)),
         RpcResponse::Progress(_) | RpcResponse::ResolvedMedia { .. } => {}
     }
     Ok(())
 }
+
 fn install_native_host(extension_id: &str) -> Result<()> {
     let exe = std::env::current_exe()?;
     let bridge_path = exe

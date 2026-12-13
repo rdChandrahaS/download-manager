@@ -119,6 +119,72 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_probed_metadata(
+        &self,
+        download_id: i64,
+        final_url: &str,
+        filepath: &str,
+        total_size: Option<u64>,
+        supports_range: bool,
+        etag: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE downloads
+             SET url = ?1, filepath = ?2, total_size = ?3, supports_range = ?4, etag = ?5
+             WHERE id = ?6",
+            params![
+                final_url,
+                filepath,
+                total_size.map(|v| v as i64),
+                supports_range as i32,
+                etag,
+                download_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_refresh_link(
+        &self,
+        download_id: i64,
+        new_url: &str,
+        headers_json: Option<&str>,
+        referer: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE downloads SET url = ?1, headers_json = ?2, referer = ?3 WHERE id = ?4",
+            params![new_url, headers_json, referer, download_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_queued(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM downloads WHERE hidden = 0 AND status = 'QUEUED'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn list_queued_ids(&self, limit: usize) -> Result<Vec<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM downloads
+             WHERE hidden = 0 AND status = 'QUEUED'
+             ORDER BY id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, i64>(0))?;
+        let mut ids = Vec::new();
+        for r in rows {
+            ids.push(r?);
+        }
+        Ok(ids)
+    }
+
     pub fn get_download(&self, id: i64) -> Result<DownloadTask> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -144,7 +210,6 @@ impl Database {
         Ok(task)
     }
 
-    /// Returns only visible user-facing downloads (hides internal .part mux tracks).
     pub fn list_downloads(&self) -> Result<Vec<DownloadTask>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -203,7 +268,6 @@ impl Database {
         Ok(result)
     }
 
-    /// Returns orphaned temp .part rows whose parent is missing or already completed/failed.
     pub fn list_orphan_temp_rows(&self) -> Result<Vec<(i64, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -232,7 +296,6 @@ impl Database {
         Ok(set)
     }
 
-    /// Sums downloaded bytes across the task itself and any hidden child tracks.
     pub fn get_downloaded_bytes(&self, download_id: i64) -> Result<u64> {
         let conn = self.conn.lock().unwrap();
         let total: i64 = conn.query_row(
@@ -246,7 +309,6 @@ impl Database {
         Ok(total.max(0) as u64)
     }
 
-    /// Deletes the download and any hidden child rows, returning (main_filepath, child_filepaths).
     pub fn delete_download(&self, download_id: i64) -> Result<(Option<String>, Vec<String>)> {
         let conn = self.conn.lock().unwrap();
         let main_path: Option<String> = conn
