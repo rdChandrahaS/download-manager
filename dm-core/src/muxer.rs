@@ -1,9 +1,48 @@
 use crate::ipc::ResolvedFormat;
 use anyhow::{anyhow, Context, Result};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::process::Command;
+
+#[derive(Deserialize)]
+struct ExtractorResponse {
+    title: String,
+    items: Vec<ResolvedFormat>,
+}
+
+/// Calls the decoupled dm-extractor microservice first; falls back to direct yt-dlp if offline.
+pub async fn resolve_media(url: &str) -> Result<(String, Vec<ResolvedFormat>)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(35))
+        .build()?;
+
+    match client
+        .post("http://127.0.0.1:17890/resolve")
+        .json(&json!({ "url": url }))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let parsed: ExtractorResponse = resp
+                .json()
+                .await
+                .context("Invalid JSON from dm-extractor microservice")?;
+            return Ok((parsed.title, parsed.items));
+        }
+        Ok(resp) => {
+            let txt = resp.text().await.unwrap_or_default();
+            eprintln!("[dm-core] dm-extractor returned error ({}), falling back to local yt-dlp", txt);
+        }
+        Err(_) => {
+            eprintln!("[dm-core] dm-extractor offline on :17890, falling back to local yt-dlp");
+        }
+    }
+
+    resolve_with_ytdlp_fallback(url).await
+}
 
 /// Losslessly muxes separated video and audio tracks into MP4 or MKV (zero re-encoding).
 pub async fn mux_video_audio(
@@ -97,8 +136,7 @@ pub async fn download_hls(
     Ok(())
 }
 
-/// Uses yt-dlp in metadata-only mode (-J) to extract all deciphered resolutions + audio bitrates.
-pub async fn resolve_with_ytdlp(url: &str) -> Result<(String, Vec<ResolvedFormat>)> {
+async fn resolve_with_ytdlp_fallback(url: &str) -> Result<(String, Vec<ResolvedFormat>)> {
     let ytdlp_bin = find_ytdlp_binary();
     let output = Command::new(&ytdlp_bin)
         .args(["-4", "--no-playlist", "--no-warnings", "--skip-download", "-J", url])
@@ -134,30 +172,32 @@ pub async fn resolve_with_ytdlp(url: &str) -> Result<(String, Vec<ResolvedFormat
         if proto != "https" && proto != "http" {
             continue;
         }
-        let vcodec = f["vcodec"].as_str().unwrap_or("none");
-        let acodec = f["acodec"].as_str().unwrap_or("none");
-        if vcodec != "none" || acodec == "none" {
+        if f["vcodec"].as_str().unwrap_or("none") != "none"
+            || f["acodec"].as_str().unwrap_or("none") == "none"
+        {
             continue;
         }
         let Some(f_url) = f["url"].as_str() else {
             continue;
         };
+        let fid = f["format_id"].as_str().unwrap_or("");
+        if fid.contains("drc") {
+            continue;
+        }
         let abr = f["abr"].as_f64().or_else(|| f["tbr"].as_f64()).unwrap_or(0.0);
-        let size = extract_size(f, duration, abr);
-        let codec = short_codec(acodec);
+        let codec = short_codec(f["acodec"].as_str().unwrap_or(""));
         let ext = f["ext"].as_str().unwrap_or("m4a").to_string();
-        let label = if abr > 0.0 {
-            format!("{}k {}", abr.round() as u64, codec)
-        } else {
-            codec.clone()
-        };
         audios.push(AudioTrack {
             url: f_url.to_string(),
             ext,
-            label,
+            label: if abr > 0.0 {
+                format!("{}k {}", abr.round() as u64, codec)
+            } else {
+                codec.clone()
+            },
             codec,
             abr,
-            size,
+            size: extract_size(f, duration, abr),
             headers: extract_headers(f),
         });
     }
@@ -206,21 +246,14 @@ pub async fn resolve_with_ytdlp(url: &str) -> Result<(String, Vec<ResolvedFormat
         let headers = extract_headers(f);
 
         if acodec != "none" {
-            let key = format!("prog-{}-{}", res_label, codec);
-            if !seen.insert(key) {
+            if !seen.insert(format!("prog-{}", res_label)) {
                 continue;
             }
-            let abr = f["abr"].as_f64().unwrap_or(0.0);
-            let a_lbl = if abr > 0.0 {
-                format!("{}k {}", abr.round() as u64, short_codec(acodec))
-            } else {
-                format!("Built-in {}", short_codec(acodec))
-            };
             items.push(ResolvedFormat {
                 id: format!("ytd-p-{}", fid),
                 kind: "direct".into(),
                 resolution: res_label,
-                audio_quality: a_lbl,
+                audio_quality: format!("Built-in {}", short_codec(acodec)),
                 codec,
                 height,
                 size_bytes: v_size,
@@ -231,14 +264,15 @@ pub async fn resolve_with_ytdlp(url: &str) -> Result<(String, Vec<ResolvedFormat
                 headers,
             });
         } else {
-            let key = format!("adp-{}-{}", res_label, codec);
-            if !seen.insert(key) {
+            let is_webm = f["ext"].as_str().unwrap_or("") == "webm" || codec == "VP9";
+            if is_webm && height <= 1080 {
                 continue;
             }
-            let is_webm = f["ext"].as_str().unwrap_or("") == "webm" || codec == "VP9";
-            let paired = if is_webm { best_webm } else { best_m4a };
             let out_ext = if is_webm { "mkv" } else { "mp4" };
-
+            if !seen.insert(format!("adp-{}-{}", res_label, out_ext)) {
+                continue;
+            }
+            let paired = if is_webm { best_webm } else { best_m4a };
             items.push(ResolvedFormat {
                 id: format!("ytd-a-{}", fid),
                 kind: if paired.is_some() { "muxed" } else { "direct" }.into(),
@@ -265,8 +299,7 @@ pub async fn resolve_with_ytdlp(url: &str) -> Result<(String, Vec<ResolvedFormat
     items.sort_by(|a, b| b.height.cmp(&a.height).then(b.size_bytes.cmp(&a.size_bytes)));
 
     for a in [best_m4a, best_webm].into_iter().flatten() {
-        let key = format!("aud-{}", a.label);
-        if seen.insert(key) {
+        if seen.insert(format!("aud-{}", a.label)) {
             items.push(ResolvedFormat {
                 id: format!("ytd-aud-{}", a.ext),
                 kind: "audio".into(),

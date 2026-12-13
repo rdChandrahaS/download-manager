@@ -8,6 +8,9 @@
 
   let settings = { ...DEFAULT_SETTINGS };
   let detectedItems = [];
+  let showAllVariants = false;
+  let lastUrl = location.href;
+
   let hostEl = null;
   let shadow = null;
   let menuEl = null;
@@ -15,7 +18,6 @@
   let menuOpen = false;
   let activeVideo = null;
 
-  // Hover button for custom extensions (e.g., .jpg, .png, .webp images & <audio> elements)
   let assetHost = null;
   let assetShadow = null;
   let hoveredAsset = null;
@@ -33,13 +35,10 @@
     }
   });
 
-  // Bridge messages from page_hook.js
   window.addEventListener("message", (ev) => {
     if (ev.source !== window || ev.data?.source !== "DM_CORE_PAGE_HOOK") return;
     if (ev.data.action === "RESET") {
-      detectedItems = [];
-      if (hostEl) hostEl.style.display = "none";
-      chrome.runtime.sendMessage({ type: "DM_RESET_TAB", url: location.href }).catch(() => {});
+      resetTabMedia();
     } else if (ev.data.action === "MEDIA") {
       chrome.runtime.sendMessage({ type: "DM_PAGE_MEDIA", items: ev.data.payload }).catch(() => {});
     }
@@ -47,10 +46,32 @@
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.type === "DM_MEDIA_UPDATE") {
-      detectedItems = msg.items || [];
+      detectedItems = deduplicateItems(msg.items || []);
       refreshVideoUI();
     }
   });
+
+  function resetTabMedia() {
+    detectedItems = [];
+    showAllVariants = false;
+    if (hostEl) hostEl.style.display = "none";
+    chrome.runtime.sendMessage({ type: "DM_RESET_TAB", url: location.href }).catch(() => {});
+  }
+
+  // Deduplicate by (resolution, codec, kind) keeping the highest-size / freshest stream
+  function deduplicateItems(raw) {
+    const map = new Map();
+    for (const item of raw) {
+      const key = `${item.kind}|${item.resolution || item.height}|${item.codec || ""}|${item.audioQuality || ""}`;
+      const prev = map.get(key);
+      if (!prev || (item.sizeBytes || 0) >= (prev.sizeBytes || 0)) {
+        map.set(key, item);
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => (b.height || 0) - (a.height || 0) || (b.sizeBytes || 0) - (a.sizeBytes || 0)
+    );
+  }
 
   function formatBytes(b) {
     if (!b || b <= 0) return "";
@@ -81,7 +102,7 @@
         .badge { background: rgba(0,0,0,0.3); padding: 1px 6px; border-radius: 10px; font-size: 11px; }
         .menu {
           display: none; position: absolute; right: 0; top: 34px; min-width: 280px;
-          max-height: 320px; overflow-y: auto; background: #161922; color: #f1f5f9;
+          max-height: 340px; overflow-y: auto; background: #161922; color: #f1f5f9;
           border: 1px solid #334155; border-radius: 8px; padding: 5px;
           box-shadow: 0 12px 32px rgba(0,0,0,0.6);
         }
@@ -96,6 +117,11 @@
         .sub-lbl { font-size: 10px; opacity: 0.78; }
         .size-tag { font-size: 11px; font-weight: 600; color: #93c5fd; white-space: nowrap; }
         .item:hover .size-tag { color: #fff; }
+        .more-btn {
+          text-align: center; padding: 6px; margin-top: 4px; font-size: 11px;
+          color: #60a5fa; border-top: 1px solid #263042; cursor: pointer;
+        }
+        .more-btn:hover { text-decoration: underline; }
         .toast {
           display: none; margin-top: 6px; background: #0f172a; color: #4ade80;
           border: 1px solid #22c55e; border-radius: 6px; padding: 6px 10px; font-size: 11px;
@@ -148,8 +174,10 @@
     shadow.getElementById("dm-count").textContent = String(detectedItems.length);
     const domHeight = activeVideo?.videoHeight || 0;
 
+    const visible = showAllVariants ? detectedItems : detectedItems.slice(0, 10);
     menuEl.innerHTML = "";
-    for (const item of detectedItems) {
+
+    for (const item of visible) {
       const resText = item.resolution || (domHeight > 0 ? `${domHeight}p` : "Video");
       const codecPart = item.codec ? ` (${item.codec})` : "";
       const audioText = item.audioQuality ? `Audio: ${item.audioQuality}` : item.kind.toUpperCase();
@@ -186,6 +214,18 @@
       menuEl.appendChild(row);
     }
 
+    if (!showAllVariants && detectedItems.length > 10) {
+      const more = document.createElement("div");
+      more.className = "more-btn";
+      more.textContent = `Show all ${detectedItems.length} variants...`;
+      more.addEventListener("click", (e) => {
+        e.stopPropagation();
+        showAllVariants = true;
+        refreshVideoUI();
+      });
+      menuEl.appendChild(more);
+    }
+
     positionVideoOverlay();
   }
 
@@ -197,7 +237,7 @@
       const r = v.getBoundingClientRect();
       if (r.width < 150 || r.height < 100) continue;
       if (r.bottom < 0 || r.top > window.innerHeight) continue;
-      const score = (r.width * r.height) * (v.paused ? 1 : 4);
+      const score = r.width * r.height * (v.paused ? 1 : 4);
       if (score > bestScore) {
         bestScore = score;
         best = v;
@@ -207,6 +247,13 @@
   }
 
   function positionVideoOverlay() {
+    // Detect SPA route changes (Instagram Reels scroll, Bilibili playlist switch)
+    if (location.href !== lastUrl) {
+      lastUrl = location.href;
+      resetTabMedia();
+      return;
+    }
+
     if (!hostEl || !settings.showOverlays || !detectedItems.length) return;
     activeVideo = findPrimaryVideo();
     if (!activeVideo) {
@@ -219,9 +266,6 @@
     hostEl.style.display = "block";
   }
 
-  // =========================================================
-  // CUSTOM EXTENSION HOVER BUTTON (e.g. .jpg, .png, .webp, .mp3)
-  // =========================================================
   function ensureAssetOverlay() {
     if (assetHost) return;
     assetHost = document.createElement("div");
@@ -278,7 +322,6 @@
       if (ext === "jpeg" && settings.extensions.includes("jpg")) return "jpg";
       if (settings.extensions.includes(ext)) return ext;
     }
-    // Check common query-based image formats (e.g., ?format=jpg on X/Twitter/CDNs)
     const fm = url.match(/[?&](?:format|fm|ext)=([a-z0-9]{2,5})/i);
     if (fm) {
       let ext = fm[1].toLowerCase();
@@ -315,11 +358,14 @@
     true
   );
 
-  // Hide hover button only when moving away from both image and button
-  document.addEventListener("scroll", () => {
-    positionVideoOverlay();
-    if (assetHost) assetHost.style.display = "none";
-  }, { passive: true });
+  document.addEventListener(
+    "scroll",
+    () => {
+      positionVideoOverlay();
+      if (assetHost) assetHost.style.display = "none";
+    },
+    { passive: true }
+  );
   window.addEventListener("resize", positionVideoOverlay, { passive: true });
   setInterval(positionVideoOverlay, 500);
 

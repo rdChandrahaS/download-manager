@@ -180,7 +180,7 @@ async fn handle_client(stream: UnixStream, manager: DownloadManager) -> Result<(
                 message: format!("{:#}", e),
             },
         },
-        RpcRequest::ResolveMedia { url } => match crate::muxer::resolve_with_ytdlp(&url).await {
+        RpcRequest::ResolveMedia { url } => match crate::muxer::resolve_media(&url).await {
             Ok((title, items)) => RpcResponse::ResolvedMedia { title, items },
             Err(e) => RpcResponse::Error {
                 message: format!("{:#}", e),

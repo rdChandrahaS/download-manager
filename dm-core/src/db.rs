@@ -1,6 +1,7 @@
 use crate::models::{DownloadStatus, DownloadTask, SegmentRecord};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -37,7 +38,9 @@ impl Database {
                  etag TEXT,
                  referer TEXT,
                  headers_json TEXT,
-                 status TEXT NOT NULL
+                 status TEXT NOT NULL,
+                 hidden INTEGER NOT NULL DEFAULT 0,
+                 parent_id INTEGER
              );
 
              CREATE TABLE IF NOT EXISTS segments (
@@ -50,16 +53,20 @@ impl Database {
              );",
         )?;
 
-        // Safe migration for Phase 1 databases
+        // Safe migrations for existing databases
         let _ = conn.execute("ALTER TABLE downloads ADD COLUMN referer TEXT", []);
         let _ = conn.execute("ALTER TABLE downloads ADD COLUMN headers_json TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN parent_id INTEGER", []);
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    /// Marks tasks left in DOWNLOADING state after an unclean crash as PAUSED on daemon boot.
     pub fn reset_interrupted_downloads(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -69,6 +76,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_download(
         &self,
         url: &str,
@@ -78,11 +86,14 @@ impl Database {
         etag: Option<&str>,
         referer: Option<&str>,
         headers_json: Option<&str>,
+        hidden: bool,
+        parent_id: Option<i64>,
     ) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO downloads (url, filepath, total_size, supports_range, etag, referer, headers_json, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO downloads
+             (url, filepath, total_size, supports_range, etag, referer, headers_json, status, hidden, parent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 url,
                 filepath,
@@ -91,10 +102,21 @@ impl Database {
                 etag,
                 referer,
                 headers_json,
-                DownloadStatus::Downloading.as_str()
+                DownloadStatus::Downloading.as_str(),
+                hidden as i32,
+                parent_id
             ],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_total_size(&self, download_id: i64, total_size: Option<u64>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE downloads SET total_size = ?1 WHERE id = ?2",
+            params![total_size.map(|v| v as i64), download_id],
+        )?;
+        Ok(())
     }
 
     pub fn get_download(&self, id: i64) -> Result<DownloadTask> {
@@ -122,11 +144,12 @@ impl Database {
         Ok(task)
     }
 
+    /// Returns only visible user-facing downloads (hides internal .part mux tracks).
     pub fn list_downloads(&self) -> Result<Vec<DownloadTask>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, url, filepath, total_size, supports_range, etag, referer, headers_json, status
-             FROM downloads ORDER BY id DESC",
+             FROM downloads WHERE hidden = 0 ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             let total_size: Option<i64> = row.get(3)?;
@@ -151,27 +174,104 @@ impl Database {
         Ok(result)
     }
 
+    pub fn get_children(&self, parent_id: i64) -> Result<Vec<DownloadTask>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, url, filepath, total_size, supports_range, etag, referer, headers_json, status
+             FROM downloads WHERE parent_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![parent_id], |row| {
+            let total_size: Option<i64> = row.get(3)?;
+            let supports_range: i32 = row.get(4)?;
+            let status: String = row.get(8)?;
+            Ok(DownloadTask {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                filepath: row.get(2)?,
+                total_size: total_size.map(|v| v as u64),
+                supports_range: supports_range != 0,
+                etag: row.get(5)?,
+                referer: row.get(6)?,
+                headers_json: row.get(7)?,
+                status: DownloadStatus::from_str(&status),
+            })
+        })?;
+        let mut result = Vec::new();
+        for r in rows {
+            result.push(r?);
+        }
+        Ok(result)
+    }
+
+    /// Returns orphaned temp .part rows whose parent is missing or already completed/failed.
+    pub fn list_orphan_temp_rows(&self) -> Result<Vec<(i64, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, filepath FROM downloads
+             WHERE (filepath LIKE '%.dm_v_%.part' OR filepath LIKE '%.dm_a_%.part')
+               AND (parent_id IS NULL OR parent_id NOT IN (
+                    SELECT id FROM downloads WHERE status = 'PAUSED'
+               ))",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn tracked_filepaths(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT filepath FROM downloads")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for r in rows {
+            set.insert(r?);
+        }
+        Ok(set)
+    }
+
+    /// Sums downloaded bytes across the task itself and any hidden child tracks.
     pub fn get_downloaded_bytes(&self, download_id: i64) -> Result<u64> {
         let conn = self.conn.lock().unwrap();
         let total: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(current_byte - start_byte), 0) FROM segments WHERE download_id = ?1",
+            "SELECT COALESCE(SUM(current_byte - start_byte), 0)
+             FROM segments
+             WHERE download_id = ?1
+                OR download_id IN (SELECT id FROM downloads WHERE parent_id = ?1)",
             params![download_id],
             |row| row.get(0),
         )?;
         Ok(total.max(0) as u64)
     }
 
-    pub fn delete_download(&self, download_id: i64) -> Result<Option<String>> {
+    /// Deletes the download and any hidden child rows, returning (main_filepath, child_filepaths).
+    pub fn delete_download(&self, download_id: i64) -> Result<(Option<String>, Vec<String>)> {
         let conn = self.conn.lock().unwrap();
-        let filepath: Option<String> = conn
+        let main_path: Option<String> = conn
             .query_row(
                 "SELECT filepath FROM downloads WHERE id = ?1",
                 params![download_id],
                 |row| row.get(0),
             )
             .ok();
+
+        let mut child_paths = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT filepath FROM downloads WHERE parent_id = ?1")?;
+            let rows = stmt.query_map(params![download_id], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                child_paths.push(r?);
+            }
+        }
+
+        conn.execute(
+            "DELETE FROM downloads WHERE parent_id = ?1",
+            params![download_id],
+        )?;
         conn.execute("DELETE FROM downloads WHERE id = ?1", params![download_id])?;
-        Ok(filepath)
+        Ok((main_path, child_paths))
     }
 
     pub fn set_status(&self, download_id: i64, status: DownloadStatus) -> Result<()> {
