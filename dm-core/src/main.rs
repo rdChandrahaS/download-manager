@@ -349,7 +349,7 @@ fn print_response(resp: RpcResponse) -> Result<()> {
             }
         }
         RpcResponse::Error { message } => return Err(anyhow!("{}", message)),
-        RpcResponse::Progress(_) => {}
+        RpcResponse::Progress(_) | RpcResponse::ResolvedMedia { .. } => {}
     }
     Ok(())
 }

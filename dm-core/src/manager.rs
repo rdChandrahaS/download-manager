@@ -3,19 +3,19 @@ use crate::engine::DownloadEngine;
 use crate::ipc::RpcResponse;
 use crate::limiter::RateLimiter;
 use crate::models::{DownloadStatus, TaskProgress, TaskSummary};
-use crate::storage::DiskWriter;
 use crate::muxer;
+use crate::storage::DiskWriter;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::sync::{broadcast, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 
 struct ActiveTask {
     cancel: CancellationToken,
     limiter: RateLimiter,
-    finished: Arc<Notify>,
+    done_rx: watch::Receiver<bool>,
 }
 
 #[derive(Clone)]
@@ -46,6 +46,7 @@ impl DownloadManager {
         self.progress_tx.subscribe()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_download(
         &self,
         url: String,
@@ -56,6 +57,23 @@ impl DownloadManager {
         headers: HashMap<String, String>,
         referer: Option<String>,
     ) -> Result<RpcResponse> {
+        let (resp, _done_rx) = self
+            .add_download_internal(url, output, filename, connections, limit_kbps, headers, referer)
+            .await?;
+        Ok(resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_download_internal(
+        &self,
+        url: String,
+        output: Option<String>,
+        filename: Option<String>,
+        connections: usize,
+        limit_kbps: u64,
+        headers: HashMap<String, String>,
+        referer: Option<String>,
+    ) -> Result<(RpcResponse, Option<watch::Receiver<bool>>)> {
         let info = self.engine.probe(&url, &headers, referer.as_deref()).await?;
 
         let filepath = match output {
@@ -93,29 +111,36 @@ impl DownloadManager {
             if total == 0 {
                 DiskWriter::open_or_create(&filepath, Some(0))?;
                 self.db.set_status(download_id, DownloadStatus::Completed)?;
-                return Ok(RpcResponse::TaskCreated {
-                    id: download_id,
-                    filepath,
-                    total_size: Some(0),
-                    supports_range: true,
-                });
+                return Ok((
+                    RpcResponse::TaskCreated {
+                        id: download_id,
+                        filepath,
+                        total_size: Some(0),
+                        supports_range: true,
+                    },
+                    None,
+                ));
             }
             self.db.insert_segment(download_id, 0, 0, total - 1)?;
         }
 
-        self.spawn_task(download_id, connections.max(1), limit_kbps)
+        let done_rx = self
+            .spawn_task(download_id, connections.max(1), limit_kbps)
             .await?;
 
-        Ok(RpcResponse::TaskCreated {
-            id: download_id,
-            filepath,
-            total_size: info.total_size,
-            supports_range: info.supports_range,
-        })
+        Ok((
+            RpcResponse::TaskCreated {
+                id: download_id,
+                filepath,
+                total_size: info.total_size,
+                supports_range: info.supports_range,
+            },
+            Some(done_rx),
+        ))
     }
 
     /// Downloads separated DASH video + audio tracks concurrently using the segmented engine,
-    /// then losslessly muxes them into one MP4 via FFmpeg.
+    /// then losslessly muxes them into MP4/MKV via FFmpeg without race conditions.
     pub async fn add_muxed(
         &self,
         video_url: String,
@@ -129,8 +154,14 @@ impl DownloadManager {
         let dl_dir = PathBuf::from(home).join("Downloads");
         let _ = std::fs::create_dir_all(&dl_dir);
 
-        let safe_name = muxer::sanitize_filename(&filename, "mp4");
+        let safe_base = muxer::sanitize_keep_ext(&filename);
+        let safe_name = if safe_base.ends_with(".mp4") || safe_base.ends_with(".mkv") {
+            safe_base
+        } else {
+            format!("{}.mp4", safe_base)
+        };
         let final_path = dl_dir.join(&safe_name);
+
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -138,8 +169,8 @@ impl DownloadManager {
         let v_path = dl_dir.join(format!(".dm_v_{}.part", stamp));
         let a_path = dl_dir.join(format!(".dm_a_{}.part", stamp));
 
-        let v_resp = self
-            .add_download(
+        let (v_resp, v_done) = self
+            .add_download_internal(
                 video_url,
                 Some(v_path.to_string_lossy().to_string()),
                 None,
@@ -150,8 +181,8 @@ impl DownloadManager {
             )
             .await?;
 
-        let a_resp = self
-            .add_download(
+        let (a_resp, a_done) = self
+            .add_download_internal(
                 audio_url,
                 Some(a_path.to_string_lossy().to_string()),
                 None,
@@ -171,23 +202,16 @@ impl DownloadManager {
             _ => return Err(anyhow!("Failed to queue audio track")),
         };
 
-        // Grab completion notifiers for both tracks
-        let (v_notify, a_notify) = {
-            let active = self.active.lock().await;
-            (
-                active.get(&v_id).map(|h| h.finished.clone()),
-                active.get(&a_id).map(|h| h.finished.clone()),
-            )
-        };
-
         let db = self.db.clone();
+        let event_tx = self.progress_tx.clone();
         let final_path_clone = final_path.clone();
+
         tokio::spawn(async move {
-            if let Some(n) = v_notify {
-                n.notified().await;
+            if let Some(mut rx) = v_done {
+                let _ = rx.wait_for(|&done| done).await;
             }
-            if let Some(n) = a_notify {
-                n.notified().await;
+            if let Some(mut rx) = a_done {
+                let _ = rx.wait_for(|&done| done).await;
             }
 
             let v_ok = db
@@ -199,7 +223,10 @@ impl DownloadManager {
                 .map(|t| t.status == DownloadStatus::Completed)
                 .unwrap_or(false);
 
-            if v_ok && a_ok {
+            let v_bytes = std::fs::metadata(&v_path).map(|m| m.len()).unwrap_or(0);
+            let a_bytes = std::fs::metadata(&a_path).map(|m| m.len()).unwrap_or(0);
+
+            if v_ok && a_ok && v_bytes > 1024 && a_bytes > 1024 {
                 match muxer::mux_video_audio(&v_path, &a_path, &final_path_clone).await {
                     Ok(()) => {
                         let _ = std::fs::remove_file(&v_path);
@@ -207,7 +234,7 @@ impl DownloadManager {
                         let _ = db.delete_download(v_id);
                         let _ = db.delete_download(a_id);
                         let size = std::fs::metadata(&final_path_clone).ok().map(|m| m.len());
-                        if let Ok(id) = db.create_download(
+                        if let Ok(new_id) = db.create_download(
                             "muxed://dash",
                             &final_path_clone.to_string_lossy(),
                             size,
@@ -216,7 +243,20 @@ impl DownloadManager {
                             None,
                             None,
                         ) {
-                            let _ = db.set_status(id, DownloadStatus::Completed);
+                            let _ = db.set_status(new_id, DownloadStatus::Completed);
+                            let _ = event_tx.send(TaskProgress {
+                                download_id: new_id,
+                                filepath: final_path_clone.to_string_lossy().to_string(),
+                                status: DownloadStatus::Completed,
+                                downloaded_bytes: size.unwrap_or(0),
+                                total_size: size,
+                                speed_bps: 0,
+                                eta_secs: None,
+                                streaming_conns: 0,
+                                connecting_conns: 0,
+                                max_conns: 0,
+                                segments: vec![],
+                            });
                         }
                         println!("Muxed DASH video -> {}", final_path_clone.display());
                     }
@@ -224,10 +264,12 @@ impl DownloadManager {
                 }
             } else {
                 eprintln!(
-                    "Skipping mux for {}: track(s) incomplete (v_ok={}, a_ok={})",
+                    "Skipping mux for {}: v_ok={} ({}B), a_ok={} ({}B)",
                     final_path_clone.display(),
                     v_ok,
-                    a_ok
+                    v_bytes,
+                    a_ok,
+                    a_bytes
                 );
             }
         });
@@ -267,11 +309,27 @@ impl DownloadManager {
         )?;
 
         let db = self.db.clone();
+        let event_tx = self.progress_tx.clone();
         let path_clone = final_path.clone();
+
         tokio::spawn(async move {
             match muxer::download_hls(&url, &path_clone, &headers, referer.as_deref()).await {
                 Ok(()) => {
+                    let size = std::fs::metadata(&path_clone).ok().map(|m| m.len());
                     let _ = db.set_status(task_id, DownloadStatus::Completed);
+                    let _ = event_tx.send(TaskProgress {
+                        download_id: task_id,
+                        filepath: path_clone.to_string_lossy().to_string(),
+                        status: DownloadStatus::Completed,
+                        downloaded_bytes: size.unwrap_or(0),
+                        total_size: size,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        streaming_conns: 0,
+                        connecting_conns: 0,
+                        max_conns: 0,
+                        segments: vec![],
+                    });
                     println!("HLS capture complete -> {}", path_clone.display());
                 }
                 Err(e) => {
@@ -382,16 +440,20 @@ impl DownloadManager {
     }
 
     pub async fn remove(&self, id: i64, delete_file: bool) -> Result<RpcResponse> {
-        let maybe_finished = {
+        let maybe_done = {
             let active = self.active.lock().await;
             active.get(&id).map(|h| {
                 h.cancel.cancel();
-                h.finished.clone()
+                h.done_rx.clone()
             })
         };
 
-        if let Some(notify) = maybe_finished {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified()).await;
+        if let Some(mut rx) = maybe_done {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                rx.wait_for(|&done| done),
+            )
+            .await;
         }
 
         let filepath = self.db.delete_download(id)?;
@@ -407,26 +469,35 @@ impl DownloadManager {
     }
 
     pub async fn shutdown_all(&self) {
-        let handles: Vec<Arc<Notify>> = {
+        let handles: Vec<watch::Receiver<bool>> = {
             let active = self.active.lock().await;
             active
                 .values()
                 .map(|h| {
                     h.cancel.cancel();
-                    h.finished.clone()
+                    h.done_rx.clone()
                 })
                 .collect()
         };
 
-        for notify in handles {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified()).await;
+        for mut rx in handles {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                rx.wait_for(|&done| done),
+            )
+            .await;
         }
     }
 
-    async fn spawn_task(&self, id: i64, connections: usize, limit_kbps: u64) -> Result<()> {
+    async fn spawn_task(
+        &self,
+        id: i64,
+        connections: usize,
+        limit_kbps: u64,
+    ) -> Result<watch::Receiver<bool>> {
         let cancel = CancellationToken::new();
         let task_limiter = RateLimiter::new(limit_kbps * 1024);
-        let finished = Arc::new(Notify::new());
+        let (done_tx, done_rx) = watch::channel(false);
 
         {
             let mut active = self.active.lock().await;
@@ -435,7 +506,7 @@ impl DownloadManager {
                 ActiveTask {
                     cancel: cancel.clone(),
                     limiter: task_limiter.clone(),
-                    finished: finished.clone(),
+                    done_rx: done_rx.clone(),
                 },
             );
         }
@@ -453,9 +524,9 @@ impl DownloadManager {
                 eprintln!("[Task #{}] Worker exited with error: {}", id, e);
             }
             active_map.lock().await.remove(&id);
-            finished.notify_waiters();
+            let _ = done_tx.send(true);
         });
 
-        Ok(())
+        Ok(done_rx)
     }
 }

@@ -39,7 +39,7 @@
     if (ev.data.action === "RESET") {
       detectedItems = [];
       if (hostEl) hostEl.style.display = "none";
-      chrome.runtime.sendMessage({ type: "DM_RESET_TAB" }).catch(() => {});
+      chrome.runtime.sendMessage({ type: "DM_RESET_TAB", url: location.href }).catch(() => {});
     } else if (ev.data.action === "MEDIA") {
       chrome.runtime.sendMessage({ type: "DM_PAGE_MEDIA", items: ev.data.payload }).catch(() => {});
     }

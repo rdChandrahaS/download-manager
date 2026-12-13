@@ -9,6 +9,26 @@ pub fn default_socket_path() -> Result<PathBuf> {
     Ok(Database::data_dir()?.join("daemon.sock"))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedFormat {
+    pub id: String,
+    pub kind: String,
+    pub resolution: String,
+    #[serde(rename = "audioQuality")]
+    pub audio_quality: String,
+    pub codec: String,
+    pub height: i64,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: u64,
+    #[serde(rename = "videoUrl")]
+    pub video_url: String,
+    #[serde(rename = "audioUrl")]
+    pub audio_url: Option<String>,
+    pub ext: String,
+    pub title: String,
+    pub headers: HashMap<String, String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum RpcRequest {
@@ -23,6 +43,25 @@ pub enum RpcRequest {
         #[serde(default)]
         headers: HashMap<String, String>,
         referer: Option<String>,
+    },
+    AddMuxed {
+        video_url: String,
+        audio_url: String,
+        filename: String,
+        connections: usize,
+        #[serde(default)]
+        headers: HashMap<String, String>,
+        referer: Option<String>,
+    },
+    AddHls {
+        url: String,
+        filename: String,
+        #[serde(default)]
+        headers: HashMap<String, String>,
+        referer: Option<String>,
+    },
+    ResolveMedia {
+        url: String,
     },
     Pause {
         id: i64,
@@ -42,22 +81,6 @@ pub enum RpcRequest {
         delete_file: bool,
     },
     Subscribe,
-    AddMuxed {
-        video_url: String,
-        audio_url: String,
-        filename: String,
-        connections: usize,
-        #[serde(default)]
-        headers: HashMap<String, String>,
-        referer: Option<String>,
-    },
-    AddHls {
-        url: String,
-        filename: String,
-        #[serde(default)]
-        headers: HashMap<String, String>,
-        referer: Option<String>,
-    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,6 +97,10 @@ pub enum RpcResponse {
     },
     TaskList {
         tasks: Vec<TaskSummary>,
+    },
+    ResolvedMedia {
+        title: String,
+        items: Vec<ResolvedFormat>,
     },
     Progress(TaskProgress),
     Error {

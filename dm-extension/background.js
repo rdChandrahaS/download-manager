@@ -17,52 +17,18 @@ chrome.storage.onChanged.addListener((changes) => {
   }
 });
 
-// YouTube itag -> resolution, codec, type
-const YT_ITAGS = {
-  18: { type: "prog", res: "360p", h: 360, codec: "H.264", audio: "96k AAC", ext: "mp4" },
-  22: { type: "prog", res: "720p", h: 720, codec: "H.264", audio: "192k AAC", ext: "mp4" },
-  134: { type: "video", res: "360p", h: 360, codec: "H.264", ext: "mp4" },
-  135: { type: "video", res: "480p", h: 480, codec: "H.264", ext: "mp4" },
-  136: { type: "video", res: "720p", h: 720, codec: "H.264", ext: "mp4" },
-  137: { type: "video", res: "1080p", h: 1080, codec: "H.264", ext: "mp4" },
-  298: { type: "video", res: "720p60", h: 720, codec: "H.264", ext: "mp4" },
-  299: { type: "video", res: "1080p60", h: 1080, codec: "H.264", ext: "mp4" },
-  244: { type: "video", res: "480p", h: 480, codec: "VP9", ext: "mkv" },
-  247: { type: "video", res: "720p", h: 720, codec: "VP9", ext: "mkv" },
-  248: { type: "video", res: "1080p", h: 1080, codec: "VP9", ext: "mkv" },
-  271: { type: "video", res: "1440p", h: 1440, codec: "VP9", ext: "mkv" },
-  302: { type: "video", res: "720p60", h: 720, codec: "VP9", ext: "mkv" },
-  303: { type: "video", res: "1080p60", h: 1080, codec: "VP9", ext: "mkv" },
-  308: { type: "video", res: "1440p60", h: 1440, codec: "VP9", ext: "mkv" },
-  313: { type: "video", res: "2160p 4K", h: 2160, codec: "VP9", ext: "mkv" },
-  315: { type: "video", res: "2160p60 4K", h: 2160, codec: "VP9", ext: "mkv" },
-  397: { type: "video", res: "480p", h: 480, codec: "AV1", ext: "mp4" },
-  398: { type: "video", res: "720p60", h: 720, codec: "AV1", ext: "mp4" },
-  399: { type: "video", res: "1080p60", h: 1080, codec: "AV1", ext: "mp4" },
-  400: { type: "video", res: "1440p60", h: 1440, codec: "AV1", ext: "mp4" },
-  401: { type: "video", res: "2160p60 4K", h: 2160, codec: "AV1", ext: "mp4" },
-  139: { type: "audio", audio: "48k AAC", bw: 48000, codec: "AAC", ext: "m4a" },
-  140: { type: "audio", audio: "128k AAC", bw: 128000, codec: "AAC", ext: "m4a" },
-  141: { type: "audio", audio: "256k AAC", bw: 256000, codec: "AAC", ext: "m4a" },
-  249: { type: "audio", audio: "50k Opus", bw: 50000, codec: "Opus", ext: "webm" },
-  250: { type: "audio", audio: "70k Opus", bw: 70000, codec: "Opus", ext: "webm" },
-  251: { type: "audio", audio: "160k Opus", bw: 160000, codec: "Opus", ext: "webm" },
-};
-
-// Per-tab state: media items + separate sniffed audio tracks (for auto-pairing DASH streams)
 const tabState = new Map();
 const recentHeaders = new Map();
 
 function getTab(tabId) {
   if (!tabState.has(tabId)) {
-    tabState.set(tabId, { items: new Map(), audios: [] });
+    tabState.set(tabId, { items: new Map(), audios: [], resolvedKey: null });
   }
   return tabState.get(tabId);
 }
 
 function broadcastTab(tabId) {
   const st = getTab(tabId);
-  // Pair any un-paired DASH video-only items with the best captured audio on this tab
   const bestAudio = st.audios.sort((a, b) => (b.bw || 0) - (a.bw || 0))[0] || null;
 
   const list = Array.from(st.items.values()).map((it) => {
@@ -87,7 +53,6 @@ function addMedia(tabId, item) {
   const st = getTab(tabId);
   const key = item.id || item.videoUrl;
   const prev = st.items.get(key);
-  // Keep richer metadata (e.g., if sizeBytes or resolution was already known)
   st.items.set(key, {
     ...(prev || {}),
     ...item,
@@ -100,12 +65,13 @@ function addMedia(tabId, item) {
 
 function addSniffedAudio(tabId, audioTrack) {
   if (tabId < 0) return;
+  // Ignore tiny notification blips / UMP init headers (< 40 KB)
+  if (audioTrack.sizeBytes > 0 && audioTrack.sizeBytes < 40 * 1024) return;
   const st = getTab(tabId);
   const idx = st.audios.findIndex((a) => a.url === audioTrack.url);
   if (idx >= 0) st.audios[idx] = audioTrack;
   else st.audios.push(audioTrack);
 
-  // Also expose as standalone Audio Only download
   addMedia(tabId, {
     id: `aud-${audioTrack.id}`,
     kind: "audio",
@@ -120,9 +86,51 @@ function addSniffedAudio(tabId, audioTrack) {
   });
 }
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+function extractYouTubeVideoId(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (!u.hostname.includes("youtube.com")) return null;
+    if (u.pathname === "/watch") return u.searchParams.get("v");
+    const m = u.pathname.match(/^\/shorts\/([a-zA-Z0-9_-]+)/);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+async function maybeResolveYouTube(tabId, pageUrl) {
+  const vid = extractYouTubeVideoId(pageUrl);
+  if (!vid) return;
+
+  const st = getTab(tabId);
+  if (st.resolvedKey === vid) return;
+  st.resolvedKey = vid;
+  st.items.clear();
+  st.audios = [];
+
+  try {
+    const resp = await sendToDaemon({ method: "resolve_media", url: pageUrl });
+    if (getTab(tabId).resolvedKey !== vid) return; // user navigated away while resolving
+    if (resp?.type === "resolved_media" && Array.isArray(resp.items)) {
+      st.items.clear();
+      for (const item of resp.items) {
+        st.items.set(item.id, item);
+      }
+      broadcastTab(tabId);
+    }
+  } catch {
+    // Allow retry if daemon wasn't ready
+    if (getTab(tabId).resolvedKey === vid) st.resolvedKey = null;
+  }
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
     tabState.delete(tabId);
+  }
+  const currentUrl = changeInfo.url || tab?.url;
+  if (currentUrl && extractYouTubeVideoId(currentUrl)) {
+    maybeResolveYouTube(tabId, currentUrl);
   }
 });
 chrome.tabs.onRemoved.addListener((tabId) => tabState.delete(tabId));
@@ -158,7 +166,6 @@ chrome.downloads.onCreated.addListener(async (dlItem) => {
   } catch {}
 });
 
-// Capture request headers
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (details.tabId < 0) return;
@@ -178,7 +185,6 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
   ["requestHeaders", "extraHeaders"]
 );
 
-// Sniff incoming media responses
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 300) return;
@@ -189,13 +195,12 @@ chrome.webRequest.onHeadersReceived.addListener(
     const realSize = extractTotalSize(details.responseHeaders);
     const hdrs = recentHeaders.get(url) || {};
 
-    // --- A. YouTube live googlevideo.com/videoplayback catcher (already deciphered!) ---
-    if (lowUrl.includes("googlevideo.com/videoplayback")) {
-      handleYouTubeWireStream(details.tabId, url, hdrs, realSize);
+    // Ignore YouTube SABR/UMP wire streams (handled cleanly by resolve_media via yt-dlp)
+    if (lowUrl.includes("googlevideo.com") || ct.includes("yt-ump")) {
       return;
     }
 
-    // --- B. Instagram / Meta fbcdn.net DASH stream decoder (fixes wrong size + missing audio!) ---
+    // Instagram / Meta fbcdn.net DASH stream decoder
     if (lowUrl.includes("fbcdn.net") || lowUrl.includes("cdninstagram.com")) {
       if (ct.startsWith("video/") || ct.startsWith("audio/") || lowUrl.includes(".mp4")) {
         handleInstagramWireStream(details.tabId, url, ct, hdrs, realSize);
@@ -203,7 +208,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       }
     }
 
-    // --- C. HLS Playlists (.m3u8) ---
+    // HLS Playlists (.m3u8)
     if (
       lowUrl.includes(".m3u8") ||
       ct.includes("application/vnd.apple.mpegurl") ||
@@ -213,8 +218,11 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
 
-    // --- D. Standalone Audio streams (.mp3, .m4a, audio/*) ---
-    if (ct.startsWith("audio/") || /\.(mp3|m4a|aac|ogg|flac|wav)(\?|$)/i.test(lowUrl)) {
+    // Standalone Audio streams (skip tiny UI sound effects < 40 KB)
+    if (
+      (ct.startsWith("audio/") || /\.(mp3|m4a|aac|ogg|flac|wav)(\?|$)/i.test(lowUrl)) &&
+      (realSize === 0 || realSize > 40 * 1024)
+    ) {
       const cleanUrl = stripByteRangeParams(url);
       const ext = extractExt(cleanUrl) || (ct.includes("mpeg") ? "mp3" : "m4a");
       addSniffedAudio(details.tabId, {
@@ -230,7 +238,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
 
-    // --- E. Generic Progressive Video ---
+    // Generic Progressive Video
     if (
       (ct.startsWith("video/") || /\.(mp4|webm|mkv)(\?|$)/i.test(lowUrl)) &&
       !lowUrl.includes(".m4s") &&
@@ -240,7 +248,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       addMedia(details.tabId, {
         id: `net-${cleanUrl.slice(0, 140)}`,
         kind: "direct",
-        resolution: "", // content.js fills in exact <video>.videoHeight!
+        resolution: "",
         audioQuality: "Built-in Audio",
         codec: ct.includes("webm") ? "WebM" : "MP4",
         height: 1,
@@ -254,66 +262,6 @@ chrome.webRequest.onHeadersReceived.addListener(
   { urls: ["<all_urls>"] },
   ["responseHeaders", "extraHeaders"]
 );
-
-function handleYouTubeWireStream(tabId, rawUrl, hdrs, headerSize) {
-  try {
-    const u = new URL(rawUrl);
-    const itag = parseInt(u.searchParams.get("itag") || "0", 10);
-    const clen = parseInt(u.searchParams.get("clen") || "0", 10) || headerSize;
-    const mime = u.searchParams.get("mime") || "";
-
-    // Strip chunk/buffer params so dm-core downloads the complete file
-    u.searchParams.delete("range");
-    u.searchParams.delete("rn");
-    u.searchParams.delete("rbuf");
-    u.searchParams.delete("ump");
-    u.searchParams.delete("srfvp");
-    const cleanUrl = u.toString();
-
-    const meta = YT_ITAGS[itag];
-    const isAudio = meta?.type === "audio" || mime.startsWith("audio/");
-
-    if (isAudio) {
-      addSniffedAudio(tabId, {
-        id: `yt-${itag}`,
-        url: cleanUrl,
-        label: meta?.audio || "Audio Track",
-        codec: meta?.codec || "Audio",
-        bw: meta?.bw || 128000,
-        sizeBytes: clen,
-        ext: meta?.ext || "m4a",
-        headers: hdrs,
-      });
-    } else if (meta?.type === "prog") {
-      addMedia(tabId, {
-        id: `yt-wire-${itag}`,
-        kind: "direct",
-        resolution: meta.res,
-        audioQuality: meta.audio,
-        codec: meta.codec,
-        height: meta.h,
-        sizeBytes: clen,
-        videoUrl: cleanUrl,
-        ext: meta.ext,
-        headers: hdrs,
-      });
-    } else {
-      addMedia(tabId, {
-        id: `yt-wire-${itag}`,
-        kind: "direct",
-        needsAudio: true, // Auto-paired with sniffed YouTube audio track in broadcastTab()
-        resolution: meta?.res || `itag ${itag}`,
-        audioQuality: "Waiting for audio...",
-        codec: meta?.codec || (mime.includes("webm") ? "VP9" : "MP4"),
-        height: meta?.h || 720,
-        sizeBytes: clen,
-        videoUrl: cleanUrl,
-        ext: meta?.ext || "mp4",
-        headers: hdrs,
-      });
-    }
-  } catch {}
-}
 
 function handleInstagramWireStream(tabId, rawUrl, ct, hdrs, headerSize) {
   try {
@@ -331,7 +279,6 @@ function handleInstagramWireStream(tabId, rawUrl, ct, hdrs, headerSize) {
     const cleanUrl = stripByteRangeParams(rawUrl);
     const isAudio = ct.startsWith("audio/") || vTag.includes("audio") || vTag.includes("_a1") || vTag.includes("heaac");
 
-    // Probe real full size via HEAD if Content-Range didn't report total size
     const resolveFullSize = async () => {
       if (!isChunked && headerSize > 0) return headerSize;
       try {
@@ -361,7 +308,7 @@ function handleInstagramWireStream(tabId, rawUrl, ct, hdrs, headerSize) {
         addMedia(tabId, {
           id: `ig-wire-${vTag || cleanUrl.slice(-24)}`,
           kind: "direct",
-          needsAudio: isDashVideoOnly, // Automatically pairs with Instagram's sniffed audio stream!
+          needsAudio: isDashVideoOnly,
           resolution: height ? `${height}p` : "",
           audioQuality: isDashVideoOnly ? "Pairing audio..." : "Built-in Audio",
           codec: vTag.includes("vp9") ? "VP9" : "H.264",
@@ -433,7 +380,6 @@ async function parseHlsPlaylist(tabId, masterUrl) {
 }
 
 function extractTotalSize(headers) {
-  // For 206 Partial Content, Content-Range: bytes 0-524287/15482910 gives the REAL total size
   const cr = getHeader(headers, "content-range");
   if (cr) {
     const m = cr.match(/\/(\d+)$/);
@@ -466,6 +412,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "DM_RESET_TAB" && tabId >= 0) {
     tabState.delete(tabId);
+    const url = msg.url || sender.tab?.url;
+    if (url && extractYouTubeVideoId(url)) {
+      maybeResolveYouTube(tabId, url);
+    }
     sendResponse({ ok: true });
     return false;
   }
@@ -477,6 +427,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "DM_GET_MEDIA" && tabId >= 0) {
+    const url = sender.tab?.url;
+    if (url && extractYouTubeVideoId(url)) {
+      maybeResolveYouTube(tabId, url);
+    }
     broadcastTab(tabId);
     sendResponse({ ok: true });
     return false;
@@ -487,9 +441,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const item = msg.item;
       const pageUrl = sender.tab?.url || msg.pageUrl;
       const headers = { ...(item.headers || {}) };
-      const cookie = (await buildCookieHeader(item.videoUrl)) || (await buildCookieHeader(pageUrl));
-      if (cookie) headers["Cookie"] = cookie;
-      headers["User-Agent"] = navigator.userAgent;
+      if (!headers["Cookie"]) {
+        const cookie = (await buildCookieHeader(item.videoUrl)) || (await buildCookieHeader(pageUrl));
+        if (cookie) headers["Cookie"] = cookie;
+      }
+      if (!headers["User-Agent"]) {
+        headers["User-Agent"] = navigator.userAgent;
+      }
 
       const ext = item.ext || extractExt(item.videoUrl) || "mp4";
       const baseTitle = (item.title || msg.pageTitle || "download")
