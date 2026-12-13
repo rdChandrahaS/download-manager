@@ -12,8 +12,22 @@ pub struct Database {
 
 impl Database {
     pub fn data_dir() -> Result<PathBuf> {
-        let home = std::env::var("HOME").context("HOME env var not set")?;
-        let dir = PathBuf::from(home).join(".local/share/idm-core");
+        #[cfg(unix)]
+        let dir = {
+            let home = std::env::var("HOME").context("HOME env var not set")?;
+            PathBuf::from(home).join(".local/share/idm-core")
+        };
+
+        #[cfg(windows)]
+        let dir = {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                PathBuf::from(local).join("idm-core")
+            } else {
+                let profile = std::env::var("USERPROFILE").context("USERPROFILE env var not set")?;
+                PathBuf::from(profile).join("AppData/Local/idm-core")
+            }
+        };
+
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }

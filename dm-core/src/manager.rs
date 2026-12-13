@@ -63,13 +63,6 @@ impl DownloadManager {
         Ok(dir)
     }
 
-    fn downloads_dir() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let dl_dir = PathBuf::from(home).join("Downloads");
-        let _ = std::fs::create_dir_all(&dl_dir);
-        dl_dir
-    }
-
     /// Avoids overwriting existing files by appending (1), (2), ... like IDM.
     fn unique_filepath(dir: &Path, filename: &str) -> PathBuf {
         let candidate = dir.join(filename);
@@ -215,7 +208,7 @@ impl DownloadManager {
 
             match self.engine.probe(&task.url, &headers, task.referer.as_deref()).await {
                 Ok(info) => {
-                    let dl_dir = Self::downloads_dir();
+                    let dl_dir = crate::os::downloads_dir();
                     let safe = muxer::sanitize_keep_ext(&info.filename);
                     let final_path = Self::unique_filepath(&dl_dir, &safe);
                     let final_str = final_path.to_string_lossy().to_string();
@@ -299,7 +292,7 @@ impl DownloadManager {
             return Err(anyhow!("No valid http/https URLs found in batch input"));
         }
 
-        let dl_dir = Self::downloads_dir();
+        let dl_dir = crate::os::downloads_dir();
         let mut count = 0usize;
 
         for url in urls {
@@ -441,7 +434,7 @@ impl DownloadManager {
         let filepath = match output {
             Some(path) => path,
             None => {
-                let dl_dir = Self::downloads_dir();
+                let dl_dir = crate::os::downloads_dir();
                 let chosen_name = filename
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| muxer::sanitize_keep_ext(&s))
@@ -506,7 +499,7 @@ impl DownloadManager {
         headers: HashMap<String, String>,
         referer: Option<String>,
     ) -> Result<RpcResponse> {
-        let dl_dir = Self::downloads_dir();
+        let dl_dir = crate::os::downloads_dir();
         let tmp_dir = Self::temp_dir()?;
 
         let safe_base = muxer::sanitize_keep_ext(&filename);
@@ -888,7 +881,7 @@ impl DownloadManager {
         headers: HashMap<String, String>,
         referer: Option<String>,
     ) -> Result<RpcResponse> {
-        let dl_dir = Self::downloads_dir();
+        let dl_dir = crate::os::downloads_dir();
         let safe_name = muxer::sanitize_filename(&filename, "mp4");
         let final_path = Self::unique_filepath(&dl_dir, &safe_name);
         let task_id = self.db.create_download(
@@ -1167,12 +1160,10 @@ fn execute_power_action(action: PowerAction) {
     match action {
         PowerAction::None => {}
         PowerAction::Suspend => {
-            println!("[Scheduler] Triggering system suspend via systemd-logind...");
-            let _ = std::process::Command::new("systemctl").arg("suspend").spawn();
+                crate::os::execute_power_action(PowerAction::Suspend);
         }
         PowerAction::PowerOff => {
-            println!("[Scheduler] Triggering system poweroff via systemd-logind...");
-            let _ = std::process::Command::new("systemctl").arg("poweroff").spawn();
+                crate::os::execute_power_action(PowerAction::PowerOff);
         }
     }
 

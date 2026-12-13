@@ -1,3 +1,4 @@
+mod os;
 mod daemon;
 mod db;
 mod engine;

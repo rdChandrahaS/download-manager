@@ -76,4 +76,8 @@ impl DiskWriter {
         file.sync_data().context("Failed to sync download file")?;
         Ok(())
     }
+
+    pub fn sync(&self) -> Result<()> {
+        self.flush()
+    }
 }

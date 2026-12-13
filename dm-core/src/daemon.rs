@@ -1,18 +1,40 @@
 use crate::db::Database;
-use crate::tools::grabber;
-use crate::ipc::{default_socket_path, RpcRequest, RpcResponse};
+use crate::ipc::{RpcRequest, RpcResponse};
 use crate::manager::DownloadManager;
+use crate::tools::grabber;
 use anyhow::Result;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, AsyncRead, AsyncWrite};
+
+#[cfg(unix)]
+use crate::ipc::default_socket_path;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use tokio::net::UnixListener;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
+
+#[cfg(windows)]
+use crate::ipc::default_pipe_name;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
 pub async fn run_daemon(force_ipv4: bool, global_limit_kbps: u64) -> Result<()> {
     let db = Database::open_default()?;
     let manager = DownloadManager::new(db, force_ipv4, global_limit_kbps)?;
     manager.start_scheduler_loop();
 
+    #[cfg(unix)]
+    run_unix_daemon(manager).await?;
+
+    #[cfg(windows)]
+    run_windows_daemon(manager).await?;
+
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn run_unix_daemon(manager: DownloadManager) -> Result<()> {
     let sock_path = default_socket_path()?;
     if sock_path.exists() {
         std::fs::remove_file(&sock_path)?;
@@ -57,8 +79,53 @@ pub async fn run_daemon(force_ipv4: bool, global_limit_kbps: u64) -> Result<()> 
     Ok(())
 }
 
-async fn handle_client(stream: UnixStream, manager: DownloadManager) -> Result<()> {
-    let (read_half, mut write_half) = stream.into_split();
+#[cfg(windows)]
+async fn run_windows_daemon(manager: DownloadManager) -> Result<()> {
+    let pipe_name = default_pipe_name();
+    let mut server: NamedPipeServer = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(pipe_name)?;
+
+    println!("dm-core daemon listening on {}", pipe_name);
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nCtrl+C received — checkpointing active downloads...");
+                break;
+            }
+            connected = server.connect() => {
+                match connected {
+                    Ok(()) => {
+                        let client_pipe = server;
+                        // Create the next pipe instance immediately so another client can connect
+                        server = ServerOptions::new().create(pipe_name)?;
+                        let mgr = manager.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_client(client_pipe, mgr).await {
+                                eprintln!("IPC client error: {}", e);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("Named pipe connect error: {}", e);
+                        server = ServerOptions::new().create(pipe_name)?;
+                    }
+                }
+            }
+        }
+    }
+
+    manager.shutdown_all().await;
+    println!("dm-core daemon stopped cleanly.");
+    Ok(())
+}
+
+async fn handle_client<IO>(stream: IO, manager: DownloadManager) -> Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
 
@@ -261,10 +328,10 @@ async fn handle_client(stream: UnixStream, manager: DownloadManager) -> Result<(
     Ok(())
 }
 
-async fn send_json(
-    write_half: &mut tokio::net::unix::OwnedWriteHalf,
-    resp: &RpcResponse,
-) -> Result<()> {
+async fn send_json<W>(write_half: &mut W, resp: &RpcResponse) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     let mut payload = serde_json::to_string(resp)?;
     payload.push('\n');
     write_half.write_all(payload.as_bytes()).await?;

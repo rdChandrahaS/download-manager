@@ -1,12 +1,12 @@
-use crate::db::Database;
 use crate::models::{GrabbedFile, QueueConfig, QueueState, TaskProgress, TaskSummary};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+#[cfg(unix)]
 pub fn default_socket_path() -> Result<PathBuf> {
-    Ok(Database::data_dir()?.join("daemon.sock"))
+    Ok(crate::os::data_dir()?.join("daemon.sock"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
