@@ -1,3 +1,4 @@
+use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,4 +143,53 @@ pub struct GrabbedFile {
     pub url: String,
     pub filename: String,
     pub ext: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSegment {
+    pub id: i64,
+    pub start: u64,
+    pub bounds: Arc<Mutex<SegmentBounds>>,
+}
+
+impl LiveSegment {
+    pub fn new(rec: &SegmentRecord) -> Self {
+        Self {
+            id: rec.id,
+            start: rec.start_byte,
+            bounds: Arc::new(Mutex::new(SegmentBounds {
+                current: rec.current_byte,
+                end: rec.end_byte,
+            })),
+        }
+    }
+
+    pub fn remaining(&self) -> u64 {
+        let b = self.bounds.lock().unwrap();
+        if b.current <= b.end {
+            b.end - b.current + 1
+        } else {
+            0
+        }
+    }
+
+    pub fn snapshot(&self) -> (u64, u64) {
+        let b = self.bounds.lock().unwrap();
+        (b.current, b.end)
+    }
+}
+
+#[derive(Debug)]
+pub struct ProbeInfo {
+    pub final_url: String,
+    pub filename: String,
+    pub total_size: Option<u64>,
+    pub supports_range: bool,
+    pub etag: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct SegmentBounds {
+    pub current: u64,
+    pub end: u64,
 }

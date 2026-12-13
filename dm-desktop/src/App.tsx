@@ -28,8 +28,16 @@ import {
   CalendarClock,
   Link2,
   ExternalLink,
+  Sun,
+  Moon,
+  OctagonX,
+  CheckCheck,
   X,
 } from "lucide-react";
+import { FileIcon } from "./components/FileIcon";
+import { DownloadConfirmModal } from "./components/DownloadConfirmModal";
+import { SettingsModal } from "./components/SettingsModal";
+import { loadSettings, saveSettings, type AppSettings } from "./components/settingsStore";
 import "./App.css";
 
 type DownloadStatus = "QUEUED" | "DOWNLOADING" | "PAUSED" | "COMPLETED" | "FAILED";
@@ -113,7 +121,7 @@ function getFileCategory(filepath: string): CategoryKey {
   if (["mp4", "mkv", "webm", "avi", "mov", "flv", "ts"].includes(ext)) return "video";
   if (["mp3", "m4a", "flac", "wav", "ogg", "aac", "opus"].includes(ext)) return "audio";
   if (["zip", "rar", "7z", "tar", "gz", "xz", "bz2"].includes(ext)) return "compressed";
-  if (["deb", "rpm", "appimage", "exe", "msi", "dmg", "sh", "bin"].includes(ext)) return "programs";
+  if (["deb", "rpm", "appimage", "exe", "msi", "dmg", "sh", "bin", "iso"].includes(ext)) return "programs";
   if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv"].includes(ext)) return "documents";
   if (["jpg", "jpeg", "png", "webp", "gif", "svg", "bmp"].includes(ext)) return "images";
   return "all";
@@ -142,6 +150,7 @@ function formatEta(secs: number | null | undefined): string {
 }
 
 export default function App() {
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [liveMap, setLiveMap] = useState<Record<number, TaskProgress>>({});
   const [daemonOnline, setDaemonOnline] = useState<boolean>(false);
@@ -152,12 +161,9 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
 
-  // Add URL modal
+  // Modals
   const [addOpen, setAddOpen] = useState(false);
-  const [newUrl, setNewUrl] = useState("");
-  const [newFilename, setNewFilename] = useState("");
-  const [newConns, setNewConns] = useState(8);
-  const [newLimit, setNewLimit] = useState(0);
+  const [setupOpen, setSetupOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   // Batch modal
@@ -187,18 +193,19 @@ export default function App() {
   const [grabSelected, setGrabSelected] = useState<Record<string, boolean>>({});
   const [grabPagesScanned, setGrabPagesScanned] = useState(0);
 
-  // Global speed limiter
+  // Global speed limiter & autostart
   const [globalLimit, setGlobalLimit] = useState("0");
-
-  // Setup modal
-  const [setupOpen, setSetupOpen] = useState(false);
-  const [extIdInput, setExtIdInput] = useState("");
   const [autostart, setAutostart] = useState(false);
 
   const showToast = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
     setTimeout(() => setToast(null), 3500);
   }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", settings.theme);
+    saveSettings(settings);
+  }, [settings]);
 
   const refreshList = useCallback(async () => {
     const [listRes, healthRes, queueRes] = await Promise.allSettled([
@@ -326,6 +333,17 @@ export default function App() {
       .reduce((sum, p) => sum + p.speed_bps, 0);
   }, [liveMap]);
 
+  function toggleTheme() {
+    setSettings((prev) => ({ ...prev, theme: prev.theme === "dark" ? "light" : "dark" }));
+  }
+
+  function handleUpdateCategoryPath(cat: string, folder: string) {
+    setSettings((prev) => ({
+      ...prev,
+      categoryPaths: { ...prev.categoryPaths, [cat]: folder },
+    }));
+  }
+
   function openQueueModal() {
     if (queueState) {
       setQMaxConc(queueState.config.max_concurrent);
@@ -336,26 +354,41 @@ export default function App() {
     setQueueOpen(true);
   }
 
-  async function handleAddSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newUrl.trim()) return;
-    setSubmitting(true);
+  async function handleConfirmStartNow(payload: {
+    url: string;
+    output: string | null;
+    filename: string | null;
+    connections: number;
+    limitKbps: number;
+  }) {
     try {
       await invoke("add_download", {
-        url: newUrl.trim(),
-        filename: newFilename.trim() || null,
-        connections: newConns,
-        limitKbps: newLimit,
+        url: payload.url,
+        output: payload.output,
+        filename: payload.filename,
+        connections: payload.connections,
+        limitKbps: payload.limitKbps,
       });
-      setAddOpen(false);
-      setNewUrl("");
-      setNewFilename("");
-      showToast("Download queued in dm-core");
+      showToast("Download started in dm-core");
       refreshList();
     } catch (err) {
       showToast(String(err), true);
-    } finally {
-      setSubmitting(false);
+      throw err;
+    }
+  }
+
+  async function handleConfirmDownloadLater(url: string) {
+    try {
+      await invoke("add_batch", {
+        patternOrUrls: url,
+        connections: settings.defaultConnections,
+        startImmediately: false,
+      });
+      showToast("Added to Queue (Download Later)");
+      refreshList();
+    } catch (err) {
+      showToast(String(err), true);
+      throw err;
     }
   }
 
@@ -366,7 +399,7 @@ export default function App() {
     try {
       const resp = await invoke<{ message?: string }>("add_batch", {
         patternOrUrls: batchText,
-        connections: 8,
+        connections: settings.defaultConnections,
         startImmediately: batchStartNow,
       });
       setBatchOpen(false);
@@ -417,7 +450,7 @@ export default function App() {
         id: selectedTask.id,
         newUrl: refreshUrlInput.trim(),
         referer: selectedTask.referer,
-        connections: 8,
+        connections: settings.defaultConnections,
       });
       setRefreshOpen(false);
       setRefreshUrlInput("");
@@ -469,7 +502,7 @@ export default function App() {
     try {
       const resp = await invoke<{ message?: string }>("add_batch", {
         patternOrUrls: urls.join("\n"),
-        connections: 8,
+        connections: settings.defaultConnections,
         startImmediately: true,
       });
       setGrabOpen(false);
@@ -490,9 +523,31 @@ export default function App() {
     }
   }
 
+  async function handleStopAll() {
+    const active = tasks.filter((t) => t.status === "DOWNLOADING");
+    if (!active.length) return;
+    await Promise.allSettled(active.map((t) => invoke("pause_download", { id: t.id })));
+    showToast(`Stopped ${active.length} active download(s)`);
+    refreshList();
+  }
+
+  async function handleDeleteCompleted() {
+    const done = tasks.filter((t) => t.status === "COMPLETED");
+    if (!done.length) return;
+    await Promise.allSettled(
+      done.map((t) => invoke("remove_download", { id: t.id, deleteFile: false }))
+    );
+    showToast(`Cleared ${done.length} completed item(s)`);
+    refreshList();
+  }
+
   async function handleResume(id: number) {
     try {
-      await invoke("resume_download", { id, connections: 8, limitKbps: null });
+      await invoke("resume_download", {
+        id,
+        connections: settings.defaultConnections,
+        limitKbps: null,
+      });
       showToast(`Resumed task #${id}`);
       refreshList();
     } catch (err) {
@@ -537,10 +592,9 @@ export default function App() {
     }
   }
 
-  async function handleLinkBrowser(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleLinkBrowser(extId: string) {
     try {
-      const msg = await invoke<string>("install_browser_bridge", { extensionId: extIdInput });
+      const msg = await invoke<string>("install_browser_bridge", { extensionId: extId });
       showToast(msg);
     } catch (err) {
       showToast(String(err), true);
@@ -609,21 +663,6 @@ export default function App() {
           <button className="btn primary" onClick={() => setAddOpen(true)}>
             <Plus size={15} /> Add URL
           </button>
-          <button className="btn" onClick={() => setBatchOpen(true)} title="Batch Wildcard / Multi-URL">
-            <ListPlus size={14} /> Batch
-          </button>
-          <button className="btn" onClick={() => setGrabOpen(true)} title="Site Grabber Spider">
-            <Globe size={14} /> Grabber
-          </button>
-          <button
-            className={`btn ${queueState?.running ? "active-btn" : ""}`}
-            onClick={openQueueModal}
-            title="Queue Scheduler & Power Actions"
-          >
-            <CalendarClock size={14} /> Queue
-            {counts.queued > 0 && <span className="mini-badge">{counts.queued}</span>}
-          </button>
-          <span className="v-sep" />
           <button
             className="btn"
             disabled={!selectedTask || selectedTask.status === "DOWNLOADING" || selectedTask.status === "COMPLETED"}
@@ -636,10 +675,49 @@ export default function App() {
             disabled={!selectedTask || selectedTask.status !== "DOWNLOADING"}
             onClick={() => selectedTask && handlePause(selectedTask.id)}
           >
-            <Pause size={14} /> Pause
+            <Pause size={14} /> Stop
           </button>
           <button
             className="btn"
+            disabled={counts.downloading === 0}
+            onClick={handleStopAll}
+            title="Stop All Active Downloads"
+          >
+            <OctagonX size={14} /> Stop All
+          </button>
+          <button
+            className="btn danger icon-only"
+            disabled={!selectedTask}
+            onClick={() => selectedTask && handleRemove(selectedTask.id, false)}
+            title="Delete Selected"
+          >
+            <Trash2 size={14} />
+          </button>
+          <button
+            className="btn"
+            disabled={counts.completed === 0}
+            onClick={handleDeleteCompleted}
+            title="Delete Completed From List"
+          >
+            <CheckCheck size={14} /> Clear Done
+          </button>
+          <span className="v-sep" />
+          <button className="btn" onClick={() => setBatchOpen(true)} title="Batch Wildcard / Multi-URL">
+            <ListPlus size={14} /> Batch
+          </button>
+          <button className="btn" onClick={() => setGrabOpen(true)} title="Site Grabber Spider">
+            <Globe size={14} /> Grabber
+          </button>
+          <button
+            className={`btn ${queueState?.running ? "active-btn" : ""}`}
+            onClick={openQueueModal}
+            title="Scheduler & Queue Settings"
+          >
+            <CalendarClock size={14} /> Scheduler
+            {counts.queued > 0 && <span className="mini-badge">{counts.queued}</span>}
+          </button>
+          <button
+            className="btn icon-only"
             disabled={!selectedTask || selectedTask.status === "DOWNLOADING" || selectedTask.status === "COMPLETED"}
             onClick={() => {
               setRefreshUrlInput("");
@@ -647,15 +725,7 @@ export default function App() {
             }}
             title="Refresh Expired Download Link"
           >
-            <Link2 size={14} /> Refresh Link
-          </button>
-          <button
-            className="btn danger icon-only"
-            disabled={!selectedTask}
-            onClick={() => selectedTask && handleRemove(selectedTask.id, false)}
-            title="Remove from list"
-          >
-            <Trash2 size={14} />
+            <Link2 size={14} />
           </button>
           <button
             className="btn icon-only"
@@ -696,8 +766,16 @@ export default function App() {
             onChange={(e) => setSearch(e.target.value)}
           />
 
-          <button className="btn icon-only" onClick={() => setSetupOpen(true)} title="Services & Browser Setup">
-            <Settings size={14} />
+          <button
+            className="btn icon-only"
+            onClick={toggleTheme}
+            title={settings.theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
+          >
+            {settings.theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+          </button>
+
+          <button className="btn" onClick={() => setSetupOpen(true)} title="Options & Configuration">
+            <Settings size={14} /> Options
           </button>
         </div>
       </header>
@@ -757,6 +835,7 @@ export default function App() {
                         : total && total > 0
                         ? Math.min(100, (done / total) * 100)
                         : 0;
+                    const name = basename(t.filepath);
 
                     return (
                       <tr
@@ -768,8 +847,9 @@ export default function App() {
                         }
                       >
                         <td className="filename-cell" title={t.filepath}>
+                          <FileIcon filename={name} size={16} />
                           <span className="task-id">#{t.id}</span>
-                          <span className="fname">{basename(t.filepath)}</span>
+                          <span className="fname">{name}</span>
                         </td>
                         <td>{formatBytes(total)}</td>
                         <td>
@@ -805,9 +885,12 @@ export default function App() {
           {selectedTask && (
             <section className="inspector">
               <div className="inspector-head">
-                <div>
-                  <strong>{basename(selectedTask.filepath)}</strong>
-                  <span className="inspector-sub">{selectedTask.filepath}</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <FileIcon filename={basename(selectedTask.filepath)} size={18} />
+                  <div>
+                    <strong>{basename(selectedTask.filepath)}</strong>
+                    <span className="inspector-sub">{selectedTask.filepath}</span>
+                  </div>
                 </div>
                 <div className="inspector-actions">
                   {(selectedTask.status === "PAUSED" || selectedTask.status === "FAILED") && (
@@ -916,67 +999,15 @@ export default function App() {
         </div>
       </footer>
 
-      {/* 1. Add URL Modal */}
+      {/* 1. Download File Info Confirm Dialog */}
       {addOpen && (
-        <div className="modal-backdrop" onClick={() => setAddOpen(false)}>
-          <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={handleAddSubmit}>
-            <div className="modal-head">
-              <h3>Add New Download</h3>
-              <button type="button" className="btn icon-only" onClick={() => setAddOpen(false)}>
-                <X size={16} />
-              </button>
-            </div>
-            <label>
-              Download URL
-              <input
-                type="url"
-                required
-                autoFocus
-                placeholder="[https://example.com/file.zip](https://example.com/file.zip)"
-                value={newUrl}
-                onChange={(e) => setNewUrl(e.target.value)}
-              />
-            </label>
-            <label>
-              Save Filename (optional)
-              <input
-                type="text"
-                placeholder="Leave blank to auto-detect from server"
-                value={newFilename}
-                onChange={(e) => setNewFilename(e.target.value)}
-              />
-            </label>
-            <div className="modal-row">
-              <label>
-                Connections (1-16)
-                <input
-                  type="number"
-                  min={1}
-                  max={16}
-                  value={newConns}
-                  onChange={(e) => setNewConns(parseInt(e.target.value || "8", 10))}
-                />
-              </label>
-              <label>
-                Speed Limit (KB/s, 0 = max)
-                <input
-                  type="number"
-                  min={0}
-                  value={newLimit}
-                  onChange={(e) => setNewLimit(parseInt(e.target.value || "0", 10))}
-                />
-              </label>
-            </div>
-            <div className="modal-actions">
-              <button type="button" className="btn" onClick={() => setAddOpen(false)}>
-                Cancel
-              </button>
-              <button type="submit" className="btn primary" disabled={submitting}>
-                {submitting ? "Probing..." : "Start Download"}
-              </button>
-            </div>
-          </form>
-        </div>
+        <DownloadConfirmModal
+          settings={settings}
+          onUpdateCategoryPath={handleUpdateCategoryPath}
+          onStartNow={handleConfirmStartNow}
+          onDownloadLater={handleConfirmDownloadLater}
+          onClose={() => setAddOpen(false)}
+        />
       )}
 
       {/* 2. Batch Wildcard & Multi-URL Modal */}
@@ -995,7 +1026,7 @@ export default function App() {
                 rows={6}
                 required
                 autoFocus
-                placeholder={"[https://example.com/chapter](https://example.com/chapter)_[001-050].jpg\n[https://example.com/archive](https://example.com/archive)_[a-f].zip"}
+                placeholder={"https://example.com/chapter_[001-050].jpg\nhttps://example.com/archive_[a-f].zip"}
                 value={batchText}
                 onChange={(e) => setBatchText(e.target.value)}
               />
@@ -1172,7 +1203,7 @@ export default function App() {
                   type="url"
                   required
                   autoFocus
-                  placeholder="[https://example.com/gallery/](https://example.com/gallery/)"
+                  placeholder="https://example.com/gallery/"
                   value={grabUrl}
                   onChange={(e) => setGrabUrl(e.target.value)}
                 />
@@ -1255,6 +1286,7 @@ export default function App() {
                           setGrabSelected((prev) => ({ ...prev, [f.url]: e.target.checked }))
                         }
                       />
+                      <FileIcon filename={f.filename} size={15} />
                       <span className="pill pill-queued">{f.ext.toUpperCase()}</span>
                       <span className="fname" title={f.url}>
                         {f.filename}
@@ -1268,60 +1300,21 @@ export default function App() {
         </div>
       )}
 
-      {/* 6. Setup & Microservices Modal */}
+      {/* 6. Multi-Tab IDM Configuration Modal */}
       {setupOpen && (
-        <div className="modal-backdrop" onClick={() => setSetupOpen(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <h3>App Setup &amp; Microservices</h3>
-              <button type="button" className="btn icon-only" onClick={() => setSetupOpen(false)}>
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="setup-row">
-              <span>Download Engine (dm-core)</span>
-              <span className={`pill ${daemonOnline ? "pill-completed" : "pill-failed"}`}>
-                {daemonOnline ? "RUNNING" : "OFFLINE"}
-              </span>
-            </div>
-            <div className="setup-row">
-              <span>Site Extractor (dm-extractor :17890)</span>
-              <span className={`pill ${extractorOnline ? "pill-completed" : "pill-failed"}`}>
-                {extractorOnline ? "RUNNING" : "OFFLINE"}
-              </span>
-            </div>
-
-            <label className="setup-check">
-              <input
-                type="checkbox"
-                checked={autostart}
-                onChange={(e) => handleToggleAutostart(e.target.checked)}
-              />
-              <span>Start DM-Core automatically when Ubuntu logs in</span>
-            </label>
-
-            <form onSubmit={handleLinkBrowser} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <label>
-                Browser Extension ID (Chrome / Brave / Edge)
-                <input
-                  type="text"
-                  placeholder="Paste 32-char ID from chrome://extensions"
-                  value={extIdInput}
-                  onChange={(e) => setExtIdInput(e.target.value)}
-                />
-              </label>
-              <div className="modal-actions">
-                <button type="button" className="btn" onClick={() => setSetupOpen(false)}>
-                  Close
-                </button>
-                <button type="submit" className="btn primary">
-                  Link Browser Bridge
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <SettingsModal
+          settings={settings}
+          daemonOnline={daemonOnline}
+          extractorOnline={extractorOnline}
+          autostart={autostart}
+          onSave={(next) => {
+            setSettings(next);
+            showToast("Configuration saved");
+          }}
+          onToggleAutostart={handleToggleAutostart}
+          onLinkBrowser={handleLinkBrowser}
+          onClose={() => setSetupOpen(false)}
+        />
       )}
 
       {toast && (

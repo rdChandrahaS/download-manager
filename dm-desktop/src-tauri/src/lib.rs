@@ -283,6 +283,7 @@ async fn list_downloads() -> Result<Value, String> {
 #[tauri::command]
 async fn add_download(
     url: String,
+    output: Option<String>,
     filename: Option<String>,
     connections: usize,
     limit_kbps: u64,
@@ -290,7 +291,7 @@ async fn add_download(
     rpc_call(json!({
         "method": "add",
         "url": url,
-        "output": null,
+        "output": output,
         "filename": filename,
         "connections": connections,
         "limit_kbps": limit_kbps,

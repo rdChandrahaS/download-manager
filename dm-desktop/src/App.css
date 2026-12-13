@@ -642,3 +642,116 @@ body,
 .grab-row:hover {
   background: var(--panel-alt);
 }
+
+/* Light Mode Theme */
+:root[data-theme="light"] {
+  --bg: #f1f5f9;
+  --panel: #ffffff;
+  --panel-alt: #e2e8f0;
+  --border: #cbd5e1;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #0284c7;
+}
+
+/* Download Confirm Dialog (Image 2) */
+.confirm-grid {
+  display: grid;
+  grid-template-columns: 1fr 110px;
+  gap: 14px;
+  align-items: start;
+}
+.confirm-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.confirm-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 14px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.confirm-icon-box {
+  padding: 8px;
+}
+.confirm-cat-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+}
+.confirm-ext-lbl {
+  font-size: 10px;
+  color: var(--muted);
+  letter-spacing: 0.5px;
+}
+.remember-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+/* Multi-Tab Settings Modal (Image 3) */
+.settings-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+.settings-tab {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  padding: 5px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.settings-tab:hover {
+  color: var(--text);
+  background: var(--panel-alt);
+}
+.settings-tab.active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 250px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.settings-group {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.settings-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.browser-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 120px;
+  overflow-y: auto;
+}
