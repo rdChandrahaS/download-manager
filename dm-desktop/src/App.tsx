@@ -11,6 +11,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { loadSettings, saveSettings, type AppSettings } from "./components/settingsStore";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { useDownloadEngine } from "./hooks/useDownloadEngine";
 import type { CategoryKey } from "./types/download";
 import { basename, formatBytes, getFileCategory } from "./utils/format";
@@ -216,6 +217,7 @@ export default function App() {
           )}
         </div>
         <div className="status-right">
+          <UpdateBanner owner="YOUR_GITHUB_OWNER" repo="YOUR_GITHUB_REPO" />
           <span>Active: {counts.downloading}</span>
           <span>Total Speed: {formatBytes(totalSpeedBps)}/s</span>
         </div>

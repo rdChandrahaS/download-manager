@@ -1,10 +1,10 @@
 mod os_platform;
+mod updater;
 
 use os_platform::{
-    get_autostart_enabled, install_bridge, is_daemon_reachable, open_target_path, open_url, resolve_sidecar, set_autostart_enabled, spawn_command, stop_sidecars,
+    get_autostart_enabled, install_bridge, is_daemon_reachable, open_target_path, open_url,
+    resolve_sidecar, set_autostart_enabled, spawn_command, stop_sidecars,
 };
-#[cfg(windows)]
-use os_platform::WINDOWS_PIPE_NAME;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
@@ -22,6 +22,8 @@ use os_platform::socket_path;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
+#[cfg(windows)]
+use os_platform::WINDOWS_PIPE_NAME;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -464,7 +466,8 @@ pub fn run() {
             remove_download,
             set_speed_limit,
             open_path,
-            open_external_url
+            open_external_url,
+            updater::check_for_update
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

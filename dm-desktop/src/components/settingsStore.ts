@@ -1,18 +1,41 @@
 import { getFileCategory } from "../utils/format";
 
+export interface SiteLogin {
+  site: string;
+  username: string;
+  password: string;
+}
+
 export interface AppSettings {
   theme: "dark" | "light";
   defaultConnections: number;
-  proxyUrl: string;
+  defaultSpeedLimit: number;
+  defaultDownloadDir: string;
   categoryPaths: Record<string, string>;
+  autoClipboard: boolean;
+  browsers: Record<string, boolean>;
+  fileTypes: string;
+  excludeSites: string;
+  showConfirmDialog: boolean;
+  duplicateAction: "ask" | "overwrite" | "rename" | "skip";
+  forceIpv4: boolean;
+  proxyMode: "none" | "http" | "socks5";
+  proxyHost: string;
+  proxyPort: string;
+  proxyUser: string;
+  proxyPass: string;
+  proxyUrl: string;
+  siteLogins: SiteLogin[];
+  soundOnComplete: boolean;
+  soundOnFail: boolean;
+  soundOnQueueDone: boolean;
 }
 
-const STORAGE_KEY = "dm_core_settings";
-
-const DEFAULT_SETTINGS: AppSettings = {
+export const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
   defaultConnections: 8,
-  proxyUrl: "",
+  defaultSpeedLimit: 0,
+  defaultDownloadDir: "",
   categoryPaths: {
     video: "",
     audio: "",
@@ -21,60 +44,122 @@ const DEFAULT_SETTINGS: AppSettings = {
     documents: "",
     images: "",
   },
+  autoClipboard: false,
+  browsers: {
+    Chrome: true,
+    Edge: true,
+    Brave: true,
+    Firefox: true,
+  },
+  fileTypes: "ZIP RAR 7Z EXE MSI DEB APPIMAGE MP4 MKV MP3 FLAC PDF ISO",
+  excludeSites: "",
+  showConfirmDialog: true,
+  duplicateAction: "rename",
+  forceIpv4: true,
+  proxyMode: "none",
+  proxyHost: "",
+  proxyPort: "",
+  proxyUser: "",
+  proxyPass: "",
+  proxyUrl: "",
+  siteLogins: [],
+  soundOnComplete: false,
+  soundOnFail: false,
+  soundOnQueueDone: false,
 };
+
+function computeProxyFromFields(s: AppSettings): string {
+  if (s.proxyMode === "none" || !s.proxyHost.trim()) {
+    return "";
+  }
+  const scheme = s.proxyMode === "socks5" ? "socks5h" : "http";
+  const auth =
+    s.proxyUser.trim() !== ""
+      ? `${encodeURIComponent(s.proxyUser.trim())}:${encodeURIComponent(s.proxyPass)}@`
+      : "";
+  const port = s.proxyPort.trim() ? `:${s.proxyPort.trim()}` : "";
+  return `${scheme}://${auth}${s.proxyHost.trim()}${port}`;
+}
+
+export function normalizeProxyUrl(
+  proxyUrl?: string | null,
+  settings?: Partial<AppSettings>
+): string | null {
+  const direct = (proxyUrl ?? "").trim();
+  if (direct) return direct;
+
+  if (settings?.proxyMode && settings.proxyMode !== "none" && settings.proxyHost?.trim()) {
+    const scheme = settings.proxyMode === "socks5" ? "socks5h" : "http";
+    const auth =
+      settings.proxyUser && settings.proxyUser.trim() !== ""
+        ? `${encodeURIComponent(settings.proxyUser.trim())}:${encodeURIComponent(
+            settings.proxyPass ?? ""
+          )}@`
+        : "";
+    const port = settings.proxyPort?.trim() ? `:${settings.proxyPort.trim()}` : "";
+    return `${scheme}://${auth}${settings.proxyHost.trim()}${port}`;
+  }
+
+  return null;
+}
+
+export function resolveCategoryOutputDir(
+  targetName: string,
+  settings: AppSettings,
+  fallbackOutput?: string | null
+): string | undefined {
+  const explicit = (fallbackOutput ?? "").trim();
+  if (explicit) return explicit;
+
+  const catKey = getFileCategory(targetName);
+  const catPath = catKey && catKey !== "all" ? (settings.categoryPaths?.[catKey] ?? "").trim() : "";
+  if (catPath) return catPath;
+
+  const defDir = (settings.defaultDownloadDir ?? "").trim();
+  return defDir || undefined;
+}
 
 export function loadSettings(): AppSettings {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      return { ...DEFAULT_SETTINGS, categoryPaths: { ...DEFAULT_SETTINGS.categoryPaths } };
-    }
-    const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    return {
-      theme: parsed.theme === "light" ? "light" : "dark",
-      defaultConnections:
-        typeof parsed.defaultConnections === "number" && parsed.defaultConnections >= 1
-          ? Math.min(32, parsed.defaultConnections)
-          : DEFAULT_SETTINGS.defaultConnections,
-      proxyUrl: typeof parsed.proxyUrl === "string" ? parsed.proxyUrl : "",
+    const raw = localStorage.getItem("dm_settings");
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw);
+
+    const normalizedLogins: SiteLogin[] = Array.isArray(parsed.siteLogins)
+      ? parsed.siteLogins.map((item: Record<string, unknown>) => ({
+          site: String(item?.site ?? item?.domain ?? ""),
+          username: String(item?.username ?? ""),
+          password: String(item?.password ?? ""),
+        }))
+      : [];
+
+    const merged: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
       categoryPaths: {
         ...DEFAULT_SETTINGS.categoryPaths,
         ...(parsed.categoryPaths || {}),
       },
+      browsers: {
+        ...DEFAULT_SETTINGS.browsers,
+        ...(parsed.browsers || {}),
+      },
+      siteLogins: normalizedLogins,
     };
+
+    const computed = computeProxyFromFields(merged);
+    merged.proxyUrl = computed || String(parsed.proxyUrl ?? "");
+    return merged;
   } catch {
-    return { ...DEFAULT_SETTINGS, categoryPaths: { ...DEFAULT_SETTINGS.categoryPaths } };
+    return DEFAULT_SETTINGS;
   }
 }
 
 export function saveSettings(settings: AppSettings): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
-  } catch {
-    // Ignore storage quota or restricted-context errors
-  }
-}
-
-export function resolveCategoryOutputDir(
-  targetNameOrUrl: string,
-  settings: AppSettings,
-  explicitOutput?: string | null
-): string | null {
-  if (explicitOutput && explicitOutput.trim()) {
-    return explicitOutput.trim();
-  }
-  const cat = getFileCategory(targetNameOrUrl);
-  if (cat !== "all") {
-    const mapped = settings.categoryPaths[cat];
-    if (mapped && mapped.trim()) {
-      return mapped.trim();
-    }
-  }
-  return null;
-}
-
-export function normalizeProxyUrl(proxyUrl: string | undefined | null): string | null {
-  if (!proxyUrl) return null;
-  const trimmed = proxyUrl.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  const computed = computeProxyFromFields(settings);
+  const normalized: AppSettings = {
+    ...settings,
+    proxyUrl: computed || (settings.proxyUrl ?? ""),
+  };
+  localStorage.setItem("dm_settings", JSON.stringify(normalized));
 }

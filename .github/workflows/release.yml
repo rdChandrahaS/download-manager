@@ -1,10 +1,9 @@
-name: Build Cross-Platform Installers
+name: Release
 
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -15,96 +14,75 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            platform: linux-x86_64
             ext: ""
-            bundle_arg: "--bundles deb"
+            bundle_glob: "dm-desktop/src-tauri/target/release/bundle/appimage/*.AppImage"
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
             ext: ".exe"
-            bundle_arg: "--bundles nsis,msi"
+            bundle_glob: "dm-desktop/src-tauri/target/release/bundle/msi/*.msi"
 
     runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: dm-desktop/package-lock.json
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
-
-      - name: Install Linux system dependencies
+      - name: Install Linux system dependencies for Tauri
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            ffmpeg
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - name: Install Windows FFmpeg
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: winget install -e --id Gyan.FFmpeg --silent
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dm-desktop/package-lock.json
 
-      - name: Build dm-core & dm-bridge sidecars
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            dm-core
+            dm-desktop/src-tauri
+
+      - name: Build dm-core release binary
         shell: bash
         run: |
           cd dm-core
-          cargo build --release --target ${{ matrix.target }}
-          BIN_DIR="../dm-desktop/src-tauri/binaries"
-          mkdir -p "$BIN_DIR"
-          cp "target/${{ matrix.target }}/release/dm-core${{ matrix.ext }}" "$BIN_DIR/dm-core-${{ matrix.target }}${{ matrix.ext }}"
-          cp "target/${{ matrix.target }}/release/dm-bridge${{ matrix.ext }}" "$BIN_DIR/dm-bridge-${{ matrix.target }}${{ matrix.ext }}"
+          cargo build --release
 
-      - name: Build standalone dm-extractor sidecar with uv + PyInstaller
-        shell: bash
-        run: |
-          cd dm-extractor
-          uv sync --dev
-          uv run pyinstaller \
-            --onefile \
-            --clean \
-            --noconfirm \
-            --name dm-extractor \
-            --paths . \
-            --hidden-import=plugins.youtube \
-            --hidden-import=plugins.generic \
-            --collect-all yt_dlp \
-            server.py
-          cp "dist/dm-extractor${{ matrix.ext }}" "../dm-desktop/src-tauri/binaries/dm-extractor-${{ matrix.target }}${{ matrix.ext }}"
-
-      - name: Install frontend dependencies & build Tauri bundle
+      - name: Install frontend dependencies and build dm-desktop
         shell: bash
         run: |
           cd dm-desktop
           npm ci
-          npx tauri build --target ${{ matrix.target }} ${{ matrix.bundle_arg }}
+          npm run tauri build
 
-      - name: Upload installers to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - name: Stage release assets
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp "dm-core/target/release/dm-core${{ matrix.ext }}" \
+             "release-assets/dm-core-${{ github.ref_name }}-${{ matrix.platform }}${{ matrix.ext }}"
+          cp "dm-desktop/src-tauri/target/release/dm-desktop${{ matrix.ext }}" \
+             "release-assets/dm-desktop-${{ github.ref_name }}-${{ matrix.platform }}${{ matrix.ext }}"
+          for f in ${{ matrix.bundle_glob }}; do
+            if [ -f "$f" ]; then
+              cp "$f" "release-assets/"
+            fi
+          done
+          ls -la release-assets
+
+      - name: Upload release assets to GitHub Release
+        uses: softprops/action-gh-release@v3
         with:
-          files: |
-            dm-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
-            dm-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
-            dm-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
