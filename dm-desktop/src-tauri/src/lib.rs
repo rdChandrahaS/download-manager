@@ -1,6 +1,11 @@
+mod os_platform;
+
+use os_platform::{
+    get_autostart_enabled, install_bridge, is_daemon_reachable, open_target_path, open_url,
+    resolve_sidecar, set_autostart_enabled, spawn_command, stop_sidecars, WINDOWS_PIPE_NAME,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -9,10 +14,15 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, WindowEvent,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 #[cfg(unix)]
+use os_platform::socket_path;
+#[cfg(unix)]
 use tokio::net::UnixStream;
+
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ClientOptions;
 
 struct SidecarState {
     children: Mutex<Vec<Child>>,
@@ -32,74 +42,10 @@ impl SidecarState {
     }
 
     fn shutdown_all(&self) {
-        let Ok(mut guard) = self.children.lock() else {
-            return;
-        };
-
-        #[cfg(unix)]
-        for child in guard.iter() {
-            unsafe {
-                libc::kill(child.id() as i32, libc::SIGTERM);
-            }
-        }
-
-        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
-        while std::time::Instant::now() < deadline {
-            let mut all_exited = true;
-            for child in guard.iter_mut() {
-                if matches!(child.try_wait(), Ok(None)) {
-                    all_exited = false;
-                }
-            }
-            if all_exited {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-
-        for child in guard.iter_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-        guard.clear();
-    }
-}
-
-fn socket_path() -> Result<PathBuf, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
-    Ok(PathBuf::from(home).join(".local/share/idm-core/daemon.sock"))
-}
-
-fn resolve_sidecar(base_name: &str) -> Result<PathBuf, String> {
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let exe_dir = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .parent()
-        .ok_or_else(|| "Cannot resolve executable directory".to_string())?
-        .to_path_buf();
-
-    let sibling = exe_dir.join(format!("{}{}", base_name, ext));
-    if sibling.exists() {
-        return Ok(sibling);
-    }
-
-    let binaries_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
-    if let Ok(entries) = std::fs::read_dir(&binaries_dir) {
-        let prefix = format!("{}-", base_name);
-        for entry in entries.flatten() {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.starts_with(&prefix) {
-                return Ok(entry.path());
-            }
+        if let Ok(mut guard) = self.children.lock() {
+            stop_sidecars(&mut guard);
         }
     }
-
-    Err(format!(
-        "Sidecar '{}' not found. Run ./build-sidecars.sh first.",
-        base_name
-    ))
 }
 
 fn ensure_sidecars_running(app: &AppHandle) {
@@ -113,47 +59,34 @@ fn ensure_sidecars_running(app: &AppHandle) {
 
     if !extractor_up {
         if let Ok(bin) = resolve_sidecar("dm-extractor") {
-            if let Ok(child) = Command::new(&bin)
-                .stdin(Stdio::null())
+            let mut cmd = Command::new(&bin);
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .spawn()
-            {
+                .stderr(Stdio::inherit());
+            if let Ok(child) = spawn_command(&mut cmd) {
                 state.track(child);
             }
         }
     }
 
-    #[cfg(unix)]
-    let daemon_up = socket_path()
-        .ok()
-        .and_then(|p| std::os::unix::net::UnixStream::connect(p).ok())
-        .is_some();
-    #[cfg(not(unix))]
-    let daemon_up = false;
-
-    if !daemon_up {
+    if !is_daemon_reachable() {
         if let Ok(bin) = resolve_sidecar("dm-core") {
-            if let Ok(child) = Command::new(&bin)
-                .args(["daemon", "-4"])
+            let mut cmd = Command::new(&bin);
+            cmd.args(["daemon", "-4"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .spawn()
-            {
+                .stderr(Stdio::inherit());
+            if let Ok(child) = spawn_command(&mut cmd) {
                 state.track(child);
             }
         }
     }
 }
 
-#[cfg(unix)]
-async fn rpc_call(payload: Value) -> Result<Value, String> {
-    let sock = socket_path()?;
-    let mut stream = UnixStream::connect(&sock)
-        .await
-        .map_err(|e| format!("Daemon offline ({}): {}", sock.display(), e))?;
-
+async fn send_rpc_over_stream<IO>(mut stream: IO, payload: Value) -> Result<Value, String>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
     let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     line.push('\n');
     stream
@@ -164,7 +97,10 @@ async fn rpc_call(payload: Value) -> Result<Value, String> {
 
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
-    reader.read_line(&mut resp).await.map_err(|e| e.to_string())?;
+    reader
+        .read_line(&mut resp)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let parsed: Value = serde_json::from_str(&resp).map_err(|e| e.to_string())?;
     if parsed.get("type").and_then(|v| v.as_str()) == Some("error") {
@@ -177,9 +113,23 @@ async fn rpc_call(payload: Value) -> Result<Value, String> {
     Ok(parsed)
 }
 
-#[cfg(not(unix))]
-async fn rpc_call(_payload: Value) -> Result<Value, String> {
-    Err("Windows Named Pipe transport coming next.".into())
+async fn rpc_call(payload: Value) -> Result<Value, String> {
+    #[cfg(unix)]
+    {
+        let sock = socket_path()?;
+        let stream = UnixStream::connect(&sock)
+            .await
+            .map_err(|e| format!("Daemon offline ({}): {}", sock.display(), e))?;
+        send_rpc_over_stream(stream, payload).await
+    }
+
+    #[cfg(windows)]
+    {
+        let client = ClientOptions::new()
+            .open(WINDOWS_PIPE_NAME)
+            .map_err(|e| format!("Daemon offline ({}): {}", WINDOWS_PIPE_NAME, e))?;
+        send_rpc_over_stream(client, payload).await
+    }
 }
 
 #[tauri::command]
@@ -193,85 +143,17 @@ async fn get_service_health() -> Result<Value, String> {
 
 #[tauri::command]
 async fn install_browser_bridge(extension_id: String) -> Result<String, String> {
-    let ext_id = extension_id.trim();
-    if ext_id.len() < 16 {
-        return Err("Enter a valid 32-character Chrome/Brave/Edge Extension ID.".into());
-    }
-
-    let bridge_bin = resolve_sidecar("dm-bridge")?;
-    let manifest = json!({
-        "name": "com.dmcore.bridge",
-        "description": "DM-Core Native Messaging Bridge",
-        "path": bridge_bin.to_string_lossy(),
-        "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{}/", ext_id)]
-    });
-    let body = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
-        let targets = [
-            ".config/google-chrome/NativeMessagingHosts",
-            ".config/chromium/NativeMessagingHosts",
-            ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-            ".config/microsoft-edge/NativeMessagingHosts",
-        ];
-        for rel in targets {
-            let dir = PathBuf::from(&home).join(rel);
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            std::fs::write(dir.join("com.dmcore.bridge.json"), &body)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(format!(
-            "Linked Chrome, Chromium, Brave & Edge to {}",
-            bridge_bin.display()
-        ))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = body;
-        Err("Use Windows installer/registry registration on Windows.".into())
-    }
+    install_bridge(&extension_id)
 }
 
 #[tauri::command]
 async fn get_autostart() -> Result<bool, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-        Ok(PathBuf::from(home)
-            .join(".config/autostart/dm-desktop.desktop")
-            .exists())
-    }
-    #[cfg(not(target_os = "linux"))]
-    Ok(false)
+    get_autostart_enabled()
 }
 
 #[tauri::command]
 async fn set_autostart(enabled: bool) -> Result<bool, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-        let dir = PathBuf::from(home).join(".config/autostart");
-        let entry = dir.join("dm-desktop.desktop");
-
-        if enabled {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let desktop = format!(
-                "[Desktop Entry]\nType=Application\nName=DM-Core Download Manager\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
-                exe.display()
-            );
-            std::fs::write(&entry, desktop).map_err(|e| e.to_string())?;
-        } else if entry.exists() {
-            std::fs::remove_file(&entry).map_err(|e| e.to_string())?;
-        }
-        Ok(enabled)
-    }
-    #[cfg(not(target_os = "linux"))]
-    Ok(enabled)
+    set_autostart_enabled(enabled)
 }
 
 #[tauri::command]
@@ -429,93 +311,68 @@ async fn set_speed_limit(id: Option<i64>, limit_kbps: u64) -> Result<Value, Stri
 
 #[tauri::command]
 async fn open_path(path: String, folder_only: bool) -> Result<(), String> {
-    let target = if folder_only {
-        PathBuf::from(&path)
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(&path))
-    } else {
-        PathBuf::from(&path)
-    };
-
-    #[cfg(target_os = "linux")]
-    Command::new("xdg-open")
-        .arg(&target)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    #[cfg(target_os = "windows")]
-    Command::new("explorer")
-        .arg(&target)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    Ok(())
+    open_target_path(&path, folder_only)
 }
 
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    Command::new("xdg-open")
-        .arg(&url)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    open_url(&url)
+}
 
-    #[cfg(target_os = "windows")]
-    Command::new("cmd")
-        .args(["/C", "start", "", &url])
-        .spawn()
-        .map_err(|e| e.to_string())?;
+async fn consume_progress_stream<IO>(app: &AppHandle, stream: IO)
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    if write_half
+        .write_all(b"{\"method\":\"subscribe\"}\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if write_half.flush().await.is_err() {
+        return;
+    }
 
-    Ok(())
+    let _ = app.emit("dm-daemon-status", true);
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("progress") {
+                        let _ = app.emit("dm-progress", val);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn start_progress_listener(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        #[cfg(unix)]
         loop {
-            let Ok(sock) = socket_path() else {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            };
-
-            match UnixStream::connect(&sock).await {
-                Ok(mut stream) => {
-                    let _ = app.emit("dm-daemon-status", true);
-                    if stream
-                        .write_all(b"{\"method\":\"subscribe\"}\n")
-                        .await
-                        .is_err()
-                    {
-                        let _ = app.emit("dm-daemon-status", false);
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
+            #[cfg(unix)]
+            {
+                if let Ok(sock) = socket_path() {
+                    if let Ok(stream) = UnixStream::connect(&sock).await {
+                        consume_progress_stream(&app, stream).await;
                     }
-                    let _ = stream.flush().await;
-
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        match reader.read_line(&mut line).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                                    if val.get("type").and_then(|v| v.as_str()) == Some("progress")
-                                    {
-                                        let _ = app.emit("dm-progress", val);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let _ = app.emit("dm-daemon-status", false);
-                }
-                Err(_) => {
-                    let _ = app.emit("dm-daemon-status", false);
                 }
             }
 
+            #[cfg(windows)]
+            {
+                if let Ok(client) = ClientOptions::new().open(WINDOWS_PIPE_NAME) {
+                    consume_progress_stream(&app, client).await;
+                }
+            }
+
+            let _ = app.emit("dm-daemon-status", false);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
