@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -22,6 +22,7 @@ import {
   Clock,
   Wifi,
   WifiOff,
+  Settings,
   X,
 } from "lucide-react";
 import "./App.css";
@@ -72,6 +73,11 @@ interface TaskProgress {
   segments: SegmentSnapshot[];
 }
 
+interface ServiceHealth {
+  daemon: boolean;
+  extractor: boolean;
+}
+
 function basename(path: string): string {
   const parts = path.split(/[\\/]/);
   return parts[parts.length - 1] || path;
@@ -114,6 +120,7 @@ export default function App() {
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [liveMap, setLiveMap] = useState<Record<number, TaskProgress>>({});
   const [daemonOnline, setDaemonOnline] = useState<boolean>(false);
+  const [extractorOnline, setExtractorOnline] = useState<boolean>(false);
   const [category, setCategory] = useState<CategoryKey>("all");
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [search, setSearch] = useState("");
@@ -130,19 +137,38 @@ export default function App() {
   // Global speed limiter state
   const [globalLimit, setGlobalLimit] = useState("0");
 
+  // Setup & Microservices modal state
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [extIdInput, setExtIdInput] = useState("");
+  const [autostart, setAutostart] = useState(false);
+
   const showToast = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
     setTimeout(() => setToast(null), 3500);
   }, []);
 
   const refreshList = useCallback(async () => {
-    try {
-      const list = await invoke<TaskSummary[]>("list_downloads");
-      setTasks(list);
-      setDaemonOnline(true);
-    } catch {
+    const [listRes, healthRes] = await Promise.allSettled([
+      invoke<TaskSummary[]>("list_downloads"),
+      invoke<ServiceHealth>("get_service_health"),
+    ]);
+
+    if (healthRes.status === "fulfilled") {
+      setDaemonOnline(healthRes.value.daemon);
+      setExtractorOnline(healthRes.value.extractor);
+    } else {
       setDaemonOnline(false);
+      setExtractorOnline(false);
     }
+
+    if (listRes.status === "fulfilled") {
+      setTasks(listRes.value);
+      setDaemonOnline(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -159,7 +185,6 @@ export default function App() {
       setDaemonOnline(true);
       setLiveMap((prev) => ({ ...prev, [p.download_id]: p }));
 
-      // Refresh full SQLite list when a task changes terminal/paused state
       if (p.status !== "DOWNLOADING") {
         refreshList();
       } else {
@@ -190,11 +215,10 @@ export default function App() {
     };
   }, [refreshList]);
 
-  // Hide hidden temporary .part mux tracks unless currently downloading
   const visibleTasks = useMemo(() => {
     return tasks.filter((t) => {
       const name = basename(t.filepath);
-      if (name.startsWith(".dm_") && t.status !== "DOWNLOADING") return false;
+      if (name.startsWith(".dm_")) return false;
       if (search.trim() && !name.toLowerCase().includes(search.toLowerCase())) return false;
 
       if (category === "all") return true;
@@ -206,9 +230,7 @@ export default function App() {
   }, [tasks, category, search]);
 
   const counts = useMemo(() => {
-    const clean = tasks.filter(
-      (t) => !(basename(t.filepath).startsWith(".dm_") && t.status !== "DOWNLOADING")
-    );
+    const clean = tasks.filter((t) => !basename(t.filepath).startsWith(".dm_"));
     const c: Record<CategoryKey, number> = {
       all: clean.length,
       downloading: 0,
@@ -315,7 +337,26 @@ export default function App() {
     }
   }
 
-  // Render 60-cell segmented visual bar (IDM style)
+  async function handleLinkBrowser(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      const msg = await invoke<string>("install_browser_bridge", { extensionId: extIdInput });
+      showToast(msg);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  }
+
+  async function handleToggleAutostart(checked: boolean) {
+    try {
+      const res = await invoke<boolean>("set_autostart", { enabled: checked });
+      setAutostart(res);
+      showToast(res ? "Will start automatically on login" : "Autostart disabled");
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  }
+
   function renderSegmentBar(live: TaskProgress) {
     const total = live.total_size || 0;
     if (total <= 0 || !live.segments.length) return null;
@@ -344,7 +385,7 @@ export default function App() {
     );
   }
 
-  const navItems: { key: CategoryKey; label: string; icon: JSX.Element; section?: string }[] = [
+  const navItems: { key: CategoryKey; label: string; icon: ReactNode; section?: string }[] = [
     { key: "all", label: "All Downloads", icon: <Layers size={15} />, section: "Status" },
     { key: "downloading", label: "Downloading", icon: <Download size={15} /> },
     { key: "unfinished", label: "Paused / Failed", icon: <Clock size={15} /> },
@@ -425,6 +466,10 @@ export default function App() {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
+
+          <button className="btn" onClick={() => setSetupOpen(true)} title="Services & Browser Setup">
+            <Settings size={14} /> Setup
+          </button>
         </div>
       </header>
 
@@ -469,7 +514,7 @@ export default function App() {
                     <td colSpan={6} className="empty-state">
                       {daemonOnline
                         ? "No downloads in this category. Click '+ Add URL' or capture a video in your browser."
-                        : "dm-core daemon is offline. Start it with: dm-core daemon -4"}
+                        : "dm-core daemon is starting up or offline..."}
                     </td>
                   </tr>
                 ) : (
@@ -615,6 +660,13 @@ export default function App() {
             {daemonOnline ? <Wifi size={13} /> : <WifiOff size={13} />}
             {daemonOnline ? "dm-core daemon connected" : "dm-core daemon offline"}
           </span>
+          <span
+            className={`daemon-dot ${extractorOnline ? "online" : "offline"}`}
+            style={{ marginLeft: 14 }}
+          >
+            {extractorOnline ? <Wifi size={13} /> : <WifiOff size={13} />}
+            {extractorOnline ? "dm-extractor online" : "dm-extractor offline"}
+          </span>
         </div>
         <div className="status-right">
           <span>Active: {counts.downloading}</span>
@@ -690,6 +742,65 @@ export default function App() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Setup & Microservices Modal */}
+      {setupOpen && (
+        <div className="modal-backdrop" onClick={() => setSetupOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h3>App Setup &amp; Microservices</h3>
+              <button type="button" className="btn icon-only" onClick={() => setSetupOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="setup-row">
+              <span>Download Engine (dm-core)</span>
+              <span className={`pill ${daemonOnline ? "pill-completed" : "pill-failed"}`}>
+                {daemonOnline ? "RUNNING" : "OFFLINE"}
+              </span>
+            </div>
+            <div className="setup-row">
+              <span>Site Extractor (dm-extractor :17890)</span>
+              <span className={`pill ${extractorOnline ? "pill-completed" : "pill-failed"}`}>
+                {extractorOnline ? "RUNNING" : "OFFLINE"}
+              </span>
+            </div>
+
+            <label className="setup-check">
+              <input
+                type="checkbox"
+                checked={autostart}
+                onChange={(e) => handleToggleAutostart(e.target.checked)}
+              />
+              <span>Start DM-Core automatically when Ubuntu logs in</span>
+            </label>
+
+            <form
+              onSubmit={handleLinkBrowser}
+              style={{ display: "flex", flexDirection: "column", gap: 8 }}
+            >
+              <label>
+                Browser Extension ID (Chrome / Brave / Edge)
+                <input
+                  type="text"
+                  placeholder="Paste 32-char ID from chrome://extensions"
+                  value={extIdInput}
+                  onChange={(e) => setExtIdInput(e.target.value)}
+                />
+              </label>
+              <div className="modal-actions">
+                <button type="button" className="btn" onClick={() => setSetupOpen(false)}>
+                  Close
+                </button>
+                <button type="submit" className="btn primary">
+                  Link Browser Bridge
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 

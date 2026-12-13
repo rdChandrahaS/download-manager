@@ -1,20 +1,171 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WindowEvent,
+    AppHandle, Emitter, Manager, State, WindowEvent,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
+struct SidecarState {
+    children: Mutex<Vec<Child>>,
+}
+
+impl SidecarState {
+    fn new() -> Self {
+        Self {
+            children: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn track(&self, child: Child) {
+        if let Ok(mut guard) = self.children.lock() {
+            guard.push(child);
+        }
+    }
+
+    /// Gracefully terminates all sidecars spawned by this app instance.
+    fn shutdown_all(&self) {
+        let Ok(mut guard) = self.children.lock() else {
+            return;
+        };
+
+        #[cfg(unix)]
+        for child in guard.iter() {
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+        }
+
+        // Wait up to 2.5s for dm-core to checkpoint SQLite and close daemon.sock
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        while std::time::Instant::now() < deadline {
+            let mut all_exited = true;
+            for child in guard.iter_mut() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    all_exited = false;
+                }
+            }
+            if all_exited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        for child in guard.iter_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        guard.clear();
+    }
+}
+
 fn socket_path() -> Result<PathBuf, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
     Ok(PathBuf::from(home).join(".local/share/idm-core/daemon.sock"))
+}
+
+/// Locates a bundled Tauri sidecar in both installed bundles (sibling of current_exe) and dev mode.
+fn resolve_sidecar(base_name: &str) -> Result<PathBuf, String> {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let exe_dir = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .parent()
+        .ok_or_else(|| "Cannot resolve executable directory".to_string())?
+        .to_path_buf();
+
+    // 1. Installed app / Tauri target dir (Tauri strips target triple next to main executable)
+    let sibling = exe_dir.join(format!("{}{}", base_name, ext));
+    if sibling.exists() {
+        return Ok(sibling);
+    }
+
+    // 2. Development fallback inside src-tauri/binaries/<name>-<triple>
+    let binaries_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+    if let Ok(entries) = std::fs::read_dir(&binaries_dir) {
+        let prefix = format!("{}-", base_name);
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.starts_with(&prefix) {
+                return Ok(entry.path());
+            }
+        }
+    }
+
+    Err(format!(
+        "Sidecar '{}' not found. Run ./build-sidecars.sh first.",
+        base_name
+    ))
+}
+
+fn ensure_sidecars_running(app: &AppHandle) {
+    let state = app.state::<SidecarState>();
+
+    // 1. Start dm-extractor microservice if port 17890 isn't already bound
+    let extractor_up = std::net::TcpStream::connect_timeout(
+        &"127.0.0.1:17890".parse().unwrap(),
+        Duration::from_millis(200),
+    )
+    .is_ok();
+
+    if !extractor_up {
+        match resolve_sidecar("dm-extractor") {
+            Ok(bin) => {
+                match Command::new(&bin)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        println!("Auto-started sidecar: {}", bin.display());
+                        state.track(child);
+                    }
+                    Err(e) => eprintln!("Failed to spawn dm-extractor: {}", e),
+                }
+            }
+            Err(e) => eprintln!("{}", e),
+        }
+    }
+
+    // 2. Start dm-core daemon if Unix socket isn't already responding
+    #[cfg(unix)]
+    let daemon_up = socket_path()
+        .ok()
+        .and_then(|p| std::os::unix::net::UnixStream::connect(p).ok())
+        .is_some();
+    #[cfg(not(unix))]
+    let daemon_up = false;
+
+    if !daemon_up {
+        match resolve_sidecar("dm-core") {
+            Ok(bin) => {
+                match Command::new(&bin)
+                    .args(["daemon", "-4"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        println!("Auto-started sidecar: {} daemon -4", bin.display());
+                        state.track(child);
+                    }
+                    Err(e) => eprintln!("Failed to spawn dm-core: {}", e),
+                }
+            }
+            Err(e) => eprintln!("{}", e),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -49,12 +200,98 @@ async fn rpc_call(payload: Value) -> Result<Value, String> {
 
 #[cfg(not(unix))]
 async fn rpc_call(_payload: Value) -> Result<Value, String> {
-    Err("Windows Named Pipe bridge will be wired in the cross-platform workspace step.".into())
+    Err("Windows Named Pipe transport coming in the cross-platform workspace step.".into())
 }
 
 #[tauri::command]
-async fn ping_daemon() -> Result<bool, String> {
-    Ok(rpc_call(json!({ "method": "ping" })).await.is_ok())
+async fn get_service_health() -> Result<Value, String> {
+    let daemon = rpc_call(json!({ "method": "ping" })).await.is_ok();
+    let extractor = tokio::net::TcpStream::connect("127.0.0.1:17890")
+        .await
+        .is_ok();
+    Ok(json!({ "daemon": daemon, "extractor": extractor }))
+}
+
+#[tauri::command]
+async fn install_browser_bridge(extension_id: String) -> Result<String, String> {
+    let ext_id = extension_id.trim();
+    if ext_id.len() < 16 {
+        return Err("Enter a valid 32-character Chrome/Brave/Edge Extension ID.".into());
+    }
+
+    let bridge_bin = resolve_sidecar("dm-bridge")?;
+    let manifest = json!({
+        "name": "com.dmcore.bridge",
+        "description": "DM-Core Native Messaging Bridge",
+        "path": bridge_bin.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{}/", ext_id)]
+    });
+    let body = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
+        let targets = [
+            ".config/google-chrome/NativeMessagingHosts",
+            ".config/chromium/NativeMessagingHosts",
+            ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+            ".config/microsoft-edge/NativeMessagingHosts",
+        ];
+        for rel in targets {
+            let dir = PathBuf::from(&home).join(rel);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("com.dmcore.bridge.json"), &body)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(format!(
+            "Linked Chrome, Chromium, Brave & Edge to {}",
+            bridge_bin.display()
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = body;
+        Err("Use Windows installer/registry registration on Windows.".into())
+    }
+}
+
+#[tauri::command]
+async fn get_autostart() -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+        let entry = PathBuf::from(home).join(".config/autostart/dm-desktop.desktop");
+        Ok(entry.exists())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(false)
+}
+
+#[tauri::command]
+async fn set_autostart(enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+        let dir = PathBuf::from(&home).join(".config/autostart");
+        let entry = dir.join("dm-desktop.desktop");
+
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let desktop = format!(
+                "[Desktop Entry]\nType=Application\nName=DM-Core Download Manager\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
+                exe.display()
+            );
+            std::fs::write(&entry, desktop).map_err(|e| e.to_string())?;
+        } else if entry.exists() {
+            std::fs::remove_file(&entry).map_err(|e| e.to_string())?;
+        }
+        Ok(enabled)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(enabled)
 }
 
 #[tauri::command]
@@ -135,19 +372,19 @@ async fn open_path(path: String, folder_only: bool) -> Result<(), String> {
     };
 
     #[cfg(target_os = "linux")]
-    std::process::Command::new("xdg-open")
+    Command::new("xdg-open")
         .arg(&target)
         .spawn()
         .map_err(|e| e.to_string())?;
 
     #[cfg(target_os = "windows")]
-    std::process::Command::new("explorer")
+    Command::new("explorer")
         .arg(&target)
         .spawn()
         .map_err(|e| e.to_string())?;
 
     #[cfg(target_os = "macos")]
-    std::process::Command::new("open")
+    Command::new("open")
         .arg(&target)
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -155,13 +392,12 @@ async fn open_path(path: String, folder_only: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Continuously subscribes to dm-core's Unix socket and pushes 500ms progress frames to React.
 fn start_progress_listener(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         #[cfg(unix)]
         loop {
             let Ok(sock) = socket_path() else {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             };
 
@@ -174,7 +410,7 @@ fn start_progress_listener(app: AppHandle) {
                         .is_err()
                     {
                         let _ = app.emit("dm-daemon-status", false);
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
                     }
                     let _ = stream.flush().await;
@@ -202,17 +438,20 @@ fn start_progress_listener(app: AppHandle) {
                 }
             }
 
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .manage(SidecarState::new())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            // Native System Tray (Ubuntu AppIndicator / Windows Taskbar)
+            // Auto-start dm-core + dm-extractor sidecars before connecting
+            ensure_sidecars_running(app.handle());
+
             let show_item = MenuItem::with_id(app, "show", "Show DM-Core", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -227,7 +466,10 @@ pub fn run() {
                             let _ = w.set_focus();
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        app.state::<SidecarState>().shutdown_all();
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -253,14 +495,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Hide to tray on window close (classic IDM behavior)
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let _ = window.hide();
                 api.prevent_close();
             }
         })
         .invoke_handler(tauri::generate_handler![
-            ping_daemon,
+            get_service_health,
+            install_browser_bridge,
+            get_autostart,
+            set_autostart,
             list_downloads,
             add_download,
             pause_download,
@@ -269,6 +513,12 @@ pub fn run() {
             set_speed_limit,
             open_path
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            app_handle.state::<SidecarState>().shutdown_all();
+        }
+    });
 }
