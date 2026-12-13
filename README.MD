@@ -1,123 +1,251 @@
-# DM-Core — Cross-Platform IDM-Style Download Manager
+# DM-Core / DM-Desktop (Download Manager)
 
 
 
-A modular, IDM-inspired desktop download manager built with a **Rust** download engine and OS abstraction layer (`dm-core`), a **Python** plugin extraction microservice (`dm-extractor`), a **Tauri v2 + React/TypeScript** desktop client (`dm-desktop`), and a **Manifest V3** browser extension (`dm-extension`).
+- **Version:** `0.0.4`
+
+- **Author:** rdchandrahas
+
+- **License / Copyright:** Copyright (c) 2026 rdchandrahas. All rights reserved.
 
 
 
-## Architecture & Module Layout
+---
 
 
+
+## Disclaimer
+
+
+
+This software ("DM-Core" / "DM-Desktop") is provided **"AS IS"**, without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose, and non-infringement.
+
+
+
+- Users are solely responsible for ensuring that their use of this download manager, site grabber, and media extractor complies with applicable local laws, copyright regulations, and the Terms of Service of any website or platform accessed.
+
+- The author assumes no liability for misuse, data loss, bandwidth consumption, IP blocks, or copyright infringement resulting from the use of this software.
+
+
+
+---
+
+
+
+## Overview & Key Features
+
+
+
+**DM-Desktop** is a cross-platform, multi-threaded desktop download manager powered by a high-performance Rust background daemon (**`dm-core`**), a Tauri v2 + React/TypeScript interface, a media/stream extractor (**`dm-extractor`**), and a Chromium/Vivaldi browser extension bridge.
+
+
+
+- **Multi-Connection Segmented Downloads:** Splits files into parallel byte-range streams (`HTTP Range`) for maximum throughput, with pause/resume support and URL refresh for expired links.
+
+- **Queue & Scheduler Management:** Configure concurrent download limits, scheduled start/stop windows, and post-queue power actions.
+
+- **Batch Downloads & Site Grabber:** Expand numeric/wildcard URL patterns or crawl pages with depth, same-domain, and file-extension filters.
+
+- **Proxy & Bandwidth Control:** Supports global and per-task speed limits (`KB/s`) as well as `HTTP` and `SOCKS5` proxies (including authentication).
+
+- **Browser Integration:** Captures downloads and media links directly from Chromium-based browsers (Chrome, Brave, Edge, Vivaldi) via Native Messaging.
+
+- **In-App Update Checker:** Automatically checks GitHub Releases for new major, minor, or patch versions (`vX.Y.Z`) and lets you download updates directly from the status bar.
+
+
+
+---
+
+
+
+## How It Works
+
+
+
+1. **Desktop UI (`dm-desktop`):**
+
+   - Built with Tauri v2 (Rust backend) and React + TypeScript (Vite frontend).
+
+   - On startup, it checks whether `dm-core` and `dm-extractor` are running; if not, it automatically launches them as background sidecar processes and creates a system tray icon.
+
+   - Communicates with `dm-core` over local IPC (Unix Domain Sockets on Linux/macOS; Named Pipes on Windows) using newline-delimited JSON-RPC, and subscribes to live progress events (`dm-progress`).
+
+
+
+2. **Core Engine Daemon (`dm-core`):**
+
+   - Manages task persistence, SQLite state (`*.db` with WAL journaling), segmented HTTP workers, retry/backoff logic, bandwidth throttling, and queue scheduling.
+
+
+
+3. **Media & Page Extractor (`dm-extractor`):**
+
+   - Runs locally on `127.0.0.1:17890` to resolve stream manifests and extract downloadable media/file links from web pages.
+
+
+
+4. **Browser Extension & Native Messaging Bridge:**
+
+   - The browser extension intercepts download events and sends metadata to the native messaging host, which forwards the task to `dm-core` and opens the confirmation dialog in `dm-desktop`.
+
+
+
+---
+
+
+
+## Project Structure
+
+
+
+```text
 
 download-manager/
 
-├── .github/workflows/   # Cross-platform CI/CD (Linux .deb + Windows .exe/.msi)
+├── .github/
 
-├── dm-core/
+│   └── workflows/
+
+│       └── release.yml          # GitHub Actions CI/CD workflow for building & publishing releases
+
+├── dm-core/                     # Rust download engine & IPC daemon
+
+│   ├── Cargo.toml
 
 │   └── src/
 
-│       ├── os/          # OS abstraction layer (mod.rs, unix.rs, windows.rs)
+│       ├── main.rs              # CLI & daemon entry point
 
-│       ├── tools/       # Batch wildcard generator (batch.rs) & BFS site grabber (grabber.rs)
+│       ├── manager.rs           # Task lifecycle, queues, and proxy configuration
 
-│       ├── daemon.rs    # Unix socket & Windows Named Pipe RPC + live progress stream
+│       ├── engine.rs            # Multi-segment HTTP download workers & throttling
 
-│       ├── engine.rs    # Multi-connection segmented downloader & work-stealing splits
+│       ├── models.rs            # Task & segment data structures
 
-│       ├── manager.rs   # Queue scheduler, time windows, power actions & link refresh
+│       └── os/                  # Platform-specific IPC (Unix sockets / Windows pipes)
 
-│       ├── muxer.rs     # FFmpeg video/audio muxing & HLS capture
+├── dm-desktop/                  # Tauri v2 + React desktop application
 
-│       └── db.rs        # SQLite WAL persistence
+│   ├── package.json
 
-├── dm-extractor/        # Local HTTP extractor service (:17890) with uv + yt-dlp & plugins/
+│   ├── src/                     # React + TypeScript UI
 
-├── dm-desktop/
+│   │   ├── App.tsx              # Main workspace, status bar, and modal orchestration
 
-│   ├── src/
+│   │   └── components/
 
-│   │   ├── components/  # FileIcon, DownloadConfirmModal, SettingsModal, settingsStore
+│   │       ├── Toolbar.tsx      # Action bar & global speed limit controls
 
-│   │   ├── App.tsx      # Main IDM-style UI, toolbar, categories, inspector & tools
+│   │       ├── Sidebar.tsx      # Status & file-category filters
 
-│   │   └── App.css      # Dark & Light themes and layout styles
+│   │       ├── DownloadsTable.tsx
 
-│   └── src-tauri/
+│   │       ├── InspectorPanel.tsx
+
+│   │       ├── SettingsModal.tsx
+
+│   │       ├── UpdateBanner.tsx # GitHub Releases version checker & update button
+
+│   │       └── settingsStore.ts # Persistent local settings & proxy/category helpers
+
+│   └── src-tauri/               # Tauri Rust host & packaging config
+
+│       ├── Cargo.toml
+
+│       ├── tauri.conf.json      # Bundle identifiers, window config, and externalBin sidecars
+
+│       ├── binaries/            # Platform-suffixed sidecar binaries (dm-core, dm-extractor)
 
 │       └── src/
 
-│           ├── os_platform/ # Tauri OS layer (mod.rs, unix.rs, windows.rs)
+│           ├── lib.rs           # Tauri commands, tray icon, sidecar lifecycle, IPC bridge
 
-│           └── lib.rs       # Tauri commands, tray icon, sidecar lifecycle & IPC client
+│           ├── updater.rs       # GitHub API release checker (check_for_update)
 
-└── dm-extension/        # MV3 browser extension + native messaging bridge (dm-bridge)
+│           └── os_platform/     # Autostart, browser native messaging host, file opener
 
+├── dm-extractor/                # Media & stream extraction service
 
+└── dm-extension/                # Chromium / Vivaldi browser extension
 
-## Key Features
+    └── manifest.json
 
-
-
-- **Segmented & Work-Stealing Engine:** Splits large files across multiple concurrent connections with dynamic work-stealing, global/per-task speed limiting, and SQLite persistence.
-
-- **OS Abstraction (`dm-core/src/os/` & `dm-desktop/src-tauri/src/os_platform/`):** Isolates platform-specific behavior—Unix domain sockets vs. Windows Named Pipes (`\\.\pipe\dm-core-daemon`), data/download directories, Windows Registry native messaging & autostart vs. Linux `.config` paths, and OS power actions (`suspend` / `power_off`).
-
-- **IDM-Style Desktop UI:** Color-coded file-type icons, category & status filters, live segment/stream inspector, **Download File Info** confirmation dialog, multi-tab **Options** modal, Dark/Light theme toggle, **Batch** wildcard/URL generator, **Grabber** spider, **Scheduler**, and **Refresh Link** for expired URLs.
-
-- **Media Extraction (`dm-extractor`):** Runs on `127.0.0.1:17890` with `uv` and `yt-dlp` plus priority-ordered site plugins (`plugins/youtube.py`, `plugins/generic.py`).
+```
 
 
 
-## Prerequisites
+---
 
 
 
-- **Rust** (`rustc`, `cargo`)
-
-- **Node.js & npm**
-
-- **`uv`** (Python environment & PyInstaller sidecar packaging)
-
-- **`ffmpeg`** in `PATH` (for DASH/HLS muxing)
-
-- **Linux only:** WebKitGTK & Tauri build dependencies (`libwebkit2gtk-4.1-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `build-essential`)
+## Local Build & Installation (Ubuntu / Debian)
 
 
 
-## Building & Running (Linux)
+1. **Build `dm-core`:**
+
+   ```bash
+
+   cd dm-core
+
+   cargo build --release
+
+   ```
 
 
 
-### 1. Build Sidecars (`dm-core`, `dm-bridge`, `dm-extractor`)
+2. **Build `dm-desktop` `.deb` installer:**
 
-cd ~/Desktop/download-manager/dm-core && cargo build --release
+   ```bash
 
-~/Desktop/download-manager/build-sidecars.sh
+   cd ../dm-desktop
 
+   npm ci
 
+   npm run tauri build -- --bundles deb
 
-### 2. Run in Development Mode
-
-cd ~/Desktop/download-manager/dm-desktop
-
-npm run tauri dev
+   ```
 
 
 
-### 3. Build & Install `.deb` Package
+3. **Install the `.deb` package:**
 
-cd ~/Desktop/download-manager/dm-desktop
+   ```bash
 
-npm run tauri build -- --bundles deb
+   sudo dpkg -i src-tauri/target/release/bundle/deb/dm-desktop_0.0.4_amd64.deb
 
-sudo apt install -y ./src-tauri/target/release/bundle/deb/dm-desktop_*.deb
+   sudo apt-get install -f -y
 
-
-
-## Cross-Platform CI/CD
+   ```
 
 
 
-The workflow in `.github/workflows/release.yml` builds sidecars and Tauri bundles on both `ubuntu-22.04` (`.deb`) and `windows-latest` (`.exe` / `.msi`) on `v*` tags or manual `workflow_dispatch`.
+---
+
+
+
+## Connecting the Extension in any browser
+
+
+
+1. Open `browser://extensions` in the browser and enable **Developer mode**.
+
+2. Click **Load unpacked** and select the `dm-extension/` directory.
+
+3. Copy the generated 32-character **Extension ID**.
+
+4. Open **DM-Desktop -> Settings**, paste the Extension ID, and link the browser bridge (on Linux, ensure the native messaging manifest is present in `~/.config/browser/NativeMessagingHosts/`).
+
+
+
+---
+
+
+
+## Copyright
+
+
+
+Copyright (c) 2026 **rdchandrahas**.  
+
+All rights reserved. Unauthorized redistribution or commercial resale without permission of the author is prohibited.
