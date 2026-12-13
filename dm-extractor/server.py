@@ -1,64 +1,153 @@
-import json
-import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from plugins import generic, youtube
+from typing import Any, Dict, List, Optional
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import yt_dlp
 
-# Priority-ordered plugin pipeline: add site-specific plugins before `generic`
-PLUGINS = [
-    youtube,
-    generic,
-]
+app = FastAPI(title="dm-extractor", version="0.3.0")
 
-HOST = "127.0.0.1"
-PORT = 17890
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-class ExtractorHandler(BaseHTTPRequestHandler):
-    def log_message(self, format: str, *args: object) -> None:
-        sys.stderr.write(f"[dm-extractor] {format % args}\n")
+class ResolveRequest(BaseModel):
+    url: str
+    proxy: Optional[str] = None
 
-    def _send_json(self, code: int, body: dict) -> None:
-        raw = json.dumps(body).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
 
-    def do_GET(self) -> None:
-        if self.path == "/health":
-            self._send_json(200, {"status": "ok", "plugins": [p.__name__ for p in PLUGINS]})
-        else:
-            self._send_json(404, {"error": "Not found"})
+class FormatItem(BaseModel):
+    id: str
+    kind: str
+    resolution: str
+    audioQuality: str
+    codec: str
+    height: int
+    sizeBytes: int
+    videoUrl: str
+    audioUrl: Optional[str] = None
+    ext: str
+    title: str
+    headers: Dict[str, str] = {}
 
-    def do_POST(self) -> None:
-        if self.path != "/resolve":
-            self._send_json(404, {"error": "Not found"})
-            return
 
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            url = (payload.get("url") or "").strip()
-            if not url:
-                self._send_json(400, {"error": "Missing url"})
-                return
+class ResolveResponse(BaseModel):
+    title: str
+    items: List[FormatItem]
 
-            for plugin in PLUGINS:
-                if plugin.can_handle(url):
-                    result = plugin.resolve(url)
-                    self._send_json(200, result)
-                    return
 
-            self._send_json(404, {"error": "No plugin matched URL"})
-        except Exception as exc:
-            self._send_json(500, {"error": str(exc)})
+def resolve_with_ytdlp(url: str, proxy: Optional[str] = None) -> ResolveResponse:
+    ydl_opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+    }
+
+    cleaned_proxy = proxy.strip() if proxy else ""
+    if cleaned_proxy:
+        ydl_opts["proxy"] = cleaned_proxy
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        if not info:
+            raise ValueError("yt-dlp returned no media metadata")
+
+        title = str(info.get("title") or "media")
+        raw_formats = info.get("formats") or []
+        items: List[FormatItem] = []
+
+        for fmt in raw_formats:
+            fmt_url = fmt.get("url")
+            if not fmt_url:
+                continue
+
+            vcodec = fmt.get("vcodec") or "none"
+            acodec = fmt.get("acodec") or "none"
+            ext = str(fmt.get("ext") or "mp4")
+            height = int(fmt.get("height") or 0)
+            size_bytes = int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
+            fmt_id = str(fmt.get("format_id") or ext)
+
+            if vcodec != "none" and acodec != "none":
+                kind = "muxed"
+                resolution = f"{height}p" if height > 0 else str(fmt.get("resolution") or "best")
+                codec = f"{vcodec} + {acodec}"
+            elif vcodec != "none":
+                kind = "video"
+                resolution = f"{height}p" if height > 0 else str(fmt.get("resolution") or "video")
+                codec = str(vcodec)
+            elif acodec != "none":
+                kind = "audio"
+                resolution = "audio"
+                codec = str(acodec)
+            else:
+                continue
+
+            abr = fmt.get("abr")
+            audio_quality = f"{int(abr)}kbps" if abr else ("none" if acodec == "none" else "audio")
+            req_headers = fmt.get("http_headers") or {}
+            clean_headers = {
+                str(k): str(v) for k, v in req_headers.items() if isinstance(k, str) and v is not None
+            }
+
+            items.append(
+                FormatItem(
+                    id=fmt_id,
+                    kind=kind,
+                    resolution=resolution,
+                    audioQuality=audio_quality,
+                    codec=codec,
+                    height=height,
+                    sizeBytes=size_bytes,
+                    videoUrl=str(fmt_url),
+                    audioUrl=None,
+                    ext=ext,
+                    title=title,
+                    headers=clean_headers,
+                )
+            )
+
+        if not items and info.get("url"):
+            ext = str(info.get("ext") or "mp4")
+            items.append(
+                FormatItem(
+                    id="default",
+                    kind="muxed",
+                    resolution="best",
+                    audioQuality="auto",
+                    codec="auto",
+                    height=int(info.get("height") or 0),
+                    sizeBytes=int(info.get("filesize") or info.get("filesize_approx") or 0),
+                    videoUrl=str(info["url"]),
+                    audioUrl=None,
+                    ext=ext,
+                    title=title,
+                    headers={},
+                )
+            )
+
+        return ResolveResponse(title=title, items=items)
+
+
+@app.get("/health")
+def health() -> Dict[str, bool]:
+    return {"ok": True}
+
+
+@app.post("/resolve", response_model=ResolveResponse)
+def resolve_endpoint(req: ResolveRequest) -> ResolveResponse:
+    try:
+        return resolve_with_ytdlp(req.url, req.proxy)
+    except yt_dlp.utils.DownloadError as exc:
+        raise HTTPException(status_code=400, detail=f"Extraction failed: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Internal extractor error: {exc}") from exc
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer((HOST, PORT), ExtractorHandler)
-    print(f"dm-extractor microservice listening on http://{HOST}:{PORT}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\ndm-extractor stopped.")
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=17890)

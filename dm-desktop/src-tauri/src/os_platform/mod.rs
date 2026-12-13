@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
 
+#[cfg(windows)]
 pub const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\dm-core-daemon";
 
 #[cfg(unix)]

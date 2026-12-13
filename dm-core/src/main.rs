@@ -9,6 +9,7 @@ mod manager;
 mod models;
 mod muxer;
 mod storage;
+mod http_client;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
@@ -123,6 +124,7 @@ async fn main() -> Result<()> {
                 limit_kbps: limit,
                 headers: header_map,
                 referer,
+                proxy_url: None,
             })
             .await?;
             print_response(resp)?;
@@ -136,6 +138,7 @@ async fn main() -> Result<()> {
                 pattern_or_urls: pattern,
                 connections,
                 start_immediately: start,
+                proxy_url: None,
             })
             .await?;
             print_response(resp)?;
@@ -153,6 +156,7 @@ async fn main() -> Result<()> {
                     id,
                     connections,
                     limit_kbps: limit,
+                    proxy_url: None,
                 })
                 .await?,
             )?;

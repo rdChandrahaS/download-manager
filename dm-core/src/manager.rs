@@ -1,14 +1,14 @@
 use crate::db::Database;
 use crate::engine::DownloadEngine;
-use crate::tools::batch;
 use crate::ipc::RpcResponse;
 use crate::limiter::RateLimiter;
 use crate::models::{
-    DownloadStatus, PowerAction, QueueConfig, QueueState, SegmentSnapshot, TaskProgress,
+    DownloadStatus, QueueConfig, QueueState, SegmentSnapshot, TaskProgress,
     TaskSummary,
 };
 use crate::muxer;
 use crate::storage::DiskWriter;
+use crate::tools::batch;
 use anyhow::{anyhow, Result};
 use chrono::Local;
 use std::collections::HashMap;
@@ -35,6 +35,7 @@ pub struct DownloadManager {
     queue_cfg: Arc<Mutex<QueueConfig>>,
     queue_running: Arc<AtomicBool>,
     queue_did_work: Arc<AtomicBool>,
+    proxy_url: Option<String>,
 }
 
 impl DownloadManager {
@@ -54,11 +55,23 @@ impl DownloadManager {
             queue_cfg: Arc::new(Mutex::new(QueueConfig::default())),
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_did_work: Arc::new(AtomicBool::new(false)),
+            proxy_url: None,
         })
     }
 
+    pub fn set_default_proxy(&mut self, proxy_url: Option<String>) {
+        self.proxy_url = proxy_url.filter(|s| !s.trim().is_empty());
+    }
+
+    fn effective_proxy<'a>(&'a self, override_proxy: Option<&'a str>) -> Option<&'a str> {
+        override_proxy
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.proxy_url.as_deref())
+    }
+
     fn temp_dir() -> Result<PathBuf> {
-        let dir = Database::data_dir()?.join("tmp");
+        let dir = crate::os::data_dir()?.join("tmp");
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -177,7 +190,7 @@ impl DownloadManager {
                     mgr.queue_running.store(false, Ordering::SeqCst);
                     if mgr.queue_did_work.swap(false, Ordering::SeqCst) {
                         println!("[Scheduler] Queue finished.");
-                        execute_power_action(cfg.power_action);
+                        crate::os::execute_power_action(cfg.power_action);
                     }
                 }
             }
@@ -206,7 +219,10 @@ impl DownloadManager {
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
 
-            match self.engine.probe(&task.url, &headers, task.referer.as_deref()).await {
+            match self
+                .engine
+                .probe(&task.url, &headers, task.referer.as_deref(), self.proxy_url.as_deref()).await
+            {
                 Ok(info) => {
                     let dl_dir = crate::os::downloads_dir();
                     let safe = muxer::sanitize_keep_ext(&info.filename);
@@ -240,7 +256,7 @@ impl DownloadManager {
         }
 
         self.db.set_status(id, DownloadStatus::Downloading)?;
-        let _ = self.spawn_single_task(id, connections.max(1), 0).await?;
+        let _ = self.spawn_single_task(id, connections.max(1), 0, None).await?;
         Ok(())
     }
 
@@ -286,7 +302,9 @@ impl DownloadManager {
         pattern_or_urls: String,
         _connections: usize,
         start_immediately: bool,
+        proxy_url: Option<String>,
     ) -> Result<RpcResponse> {
+        let _active_proxy = self.effective_proxy(proxy_url.as_deref());
         let urls = batch::expand_batch_pattern(&pattern_or_urls);
         if urls.is_empty() {
             return Err(anyhow!("No valid http/https URLs found in batch input"));
@@ -334,6 +352,7 @@ impl DownloadManager {
     }
 
     /// Refreshes an expired CDN URL for a paused/failed task without losing partial bytes.
+    #[allow(clippy::too_many_arguments)]
     pub async fn refresh_url(
         &self,
         id: i64,
@@ -341,7 +360,9 @@ impl DownloadManager {
         headers: HashMap<String, String>,
         referer: Option<String>,
         connections: usize,
+        proxy_url: Option<String>,
     ) -> Result<RpcResponse> {
+        let _active_proxy = self.effective_proxy(proxy_url.as_deref());
         {
             let active = self.active.lock().await;
             if active.contains_key(&id) {
@@ -372,8 +393,7 @@ impl DownloadManager {
 
         let info = self
             .engine
-            .probe(&new_url, &effective_headers, effective_ref.as_deref())
-            .await?;
+            .probe(&new_url, &effective_headers, effective_ref.as_deref(), self.effective_proxy(proxy_url.as_deref())).await?;
 
         if let (Some(old_sz), Some(new_sz)) = (task.total_size, info.total_size) {
             if old_sz != new_sz {
@@ -398,7 +418,6 @@ impl DownloadManager {
             effective_ref.as_deref(),
         )?;
 
-        // Ensure a segment exists if the previous attempt failed before creating one
         if info.supports_range && self.db.get_segments(id)?.is_empty() {
             if let Some(total) = info.total_size.filter(|&n| n > 0) {
                 self.db.update_total_size(id, Some(total))?;
@@ -407,7 +426,7 @@ impl DownloadManager {
         }
 
         self.db.set_status(id, DownloadStatus::Downloading)?;
-        let _ = self.spawn_single_task(id, connections.max(1), 0).await?;
+        let _ = self.spawn_single_task(id, connections.max(1), 0, None).await?;
 
         Ok(RpcResponse::Ok {
             message: format!("Link refreshed — resuming task #{} from saved offsets", id),
@@ -428,8 +447,10 @@ impl DownloadManager {
         limit_kbps: u64,
         headers: HashMap<String, String>,
         referer: Option<String>,
+        proxy_url: Option<String>,
     ) -> Result<RpcResponse> {
-        let info = self.engine.probe(&url, &headers, referer.as_deref()).await?;
+        let _active_proxy = self.effective_proxy(proxy_url.as_deref());
+        let info = self.engine.probe(&url, &headers, referer.as_deref(), self.effective_proxy(proxy_url.as_deref())).await?;
 
         let filepath = match output {
             Some(path) => path,
@@ -479,7 +500,7 @@ impl DownloadManager {
         }
 
         let _done_rx = self
-            .spawn_single_task(download_id, connections.max(1), limit_kbps)
+            .spawn_single_task(download_id, connections.max(1), limit_kbps, proxy_url.clone())
             .await?;
 
         Ok(RpcResponse::TaskCreated {
@@ -490,6 +511,7 @@ impl DownloadManager {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_muxed(
         &self,
         video_url: String,
@@ -498,7 +520,9 @@ impl DownloadManager {
         connections: usize,
         headers: HashMap<String, String>,
         referer: Option<String>,
+        proxy_url: Option<String>,
     ) -> Result<RpcResponse> {
+        let _active_proxy = self.effective_proxy(proxy_url.as_deref());
         let dl_dir = crate::os::downloads_dir();
         let tmp_dir = Self::temp_dir()?;
 
@@ -511,8 +535,8 @@ impl DownloadManager {
         let final_path = Self::unique_filepath(&dl_dir, &safe_name);
 
         let (v_info, a_info) = tokio::try_join!(
-            self.engine.probe(&video_url, &headers, referer.as_deref()),
-            self.engine.probe(&audio_url, &headers, referer.as_deref())
+            self.engine.probe(&video_url, &headers, referer.as_deref(), self.effective_proxy(proxy_url.as_deref())),
+            self.engine.probe(&audio_url, &headers, referer.as_deref(), self.effective_proxy(proxy_url.as_deref()))
         )?;
 
         let v_total = v_info.total_size.unwrap_or(0);
@@ -589,7 +613,8 @@ impl DownloadManager {
             a_total,
             connections.max(1),
             0,
-        )
+                proxy_url.clone(),
+            )
         .await?;
 
         Ok(RpcResponse::Ok {
@@ -610,7 +635,9 @@ impl DownloadManager {
         a_total: u64,
         connections: usize,
         limit_kbps: u64,
+        proxy_url: Option<String>,
     ) -> Result<()> {
+        let effective_proxy = self.effective_proxy(proxy_url.as_deref()).map(str::to_string);
         let cancel = CancellationToken::new();
         let task_limiter = RateLimiter::new(limit_kbps * 1024);
         let (done_tx, done_rx) = watch::channel(false);
@@ -646,8 +673,12 @@ impl DownloadManager {
             let gl = self.global_limiter.clone();
             let c = cancel.clone();
             let tx = child_tx.clone();
+            let px = effective_proxy.clone();
             Some(tokio::spawn(async move {
-                if let Err(e) = eng.run_task(v_id, connections.max(1), tl, gl, c, tx).await {
+                if let Err(e) = eng
+                    .run_task(v_id, connections.max(1), tl, gl, c, tx, px.as_deref())
+                    .await
+                {
                     eprintln!("[Task #{} video track] error: {}", main_id, e);
                 }
             }))
@@ -662,9 +693,10 @@ impl DownloadManager {
             let gl = self.global_limiter.clone();
             let c = cancel.clone();
             let tx = child_tx.clone();
+            let px = effective_proxy.clone();
             Some(tokio::spawn(async move {
                 if let Err(e) = eng
-                    .run_task(a_id, connections.min(4).max(1), tl, gl, c, tx)
+                    .run_task(a_id, connections.min(4).max(1), tl, gl, c, tx, px.as_deref())
                     .await
                 {
                     eprintln!("[Task #{} audio track] error: {}", main_id, e);
@@ -874,13 +906,16 @@ impl DownloadManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_hls(
         &self,
         url: String,
         filename: String,
         headers: HashMap<String, String>,
         referer: Option<String>,
+        proxy_url: Option<String>,
     ) -> Result<RpcResponse> {
+        let _active_proxy = self.effective_proxy(proxy_url.as_deref());
         let dl_dir = crate::os::downloads_dir();
         let safe_name = muxer::sanitize_filename(&filename, "mp4");
         let final_path = Self::unique_filepath(&dl_dir, &safe_name);
@@ -941,7 +976,9 @@ impl DownloadManager {
         id: i64,
         connections: usize,
         limit_kbps: Option<u64>,
+        proxy_url: Option<String>,
     ) -> Result<RpcResponse> {
+        let _active_proxy = self.effective_proxy(proxy_url.as_deref());
         {
             let active = self.active.lock().await;
             if active.contains_key(&id) {
@@ -983,6 +1020,7 @@ impl DownloadManager {
                 a_child.total_size.unwrap_or(0),
                 connections.max(1),
                 limit_kbps.unwrap_or(0),
+                proxy_url.clone(),
             )
             .await?;
 
@@ -993,7 +1031,7 @@ impl DownloadManager {
 
         self.db.set_status(id, DownloadStatus::Downloading)?;
         let _done_rx = self
-            .spawn_single_task(id, connections.max(1), limit_kbps.unwrap_or(0))
+            .spawn_single_task(id, connections.max(1), limit_kbps.unwrap_or(0), proxy_url.clone())
             .await?;
 
         Ok(RpcResponse::Ok {
@@ -1118,7 +1156,9 @@ impl DownloadManager {
         id: i64,
         connections: usize,
         limit_kbps: u64,
+        proxy_url: Option<String>,
     ) -> Result<watch::Receiver<bool>> {
+        let effective_proxy = self.effective_proxy(proxy_url.as_deref()).map(str::to_string);
         let cancel = CancellationToken::new();
         let task_limiter = RateLimiter::new(limit_kbps * 1024);
         let (done_tx, done_rx) = watch::channel(false);
@@ -1142,7 +1182,15 @@ impl DownloadManager {
 
         tokio::spawn(async move {
             if let Err(e) = engine
-                .run_task(id, connections, task_limiter, global_limiter, cancel, event_tx)
+                .run_task(
+                    id,
+                    connections,
+                    task_limiter,
+                    global_limiter,
+                    cancel,
+                    event_tx,
+                    effective_proxy.as_deref(),
+                )
                 .await
             {
                 eprintln!("[Task #{}] Worker exited with error: {}", id, e);
@@ -1153,20 +1201,4 @@ impl DownloadManager {
 
         Ok(done_rx)
     }
-}
-
-fn execute_power_action(action: PowerAction) {
-    #[cfg(target_os = "linux")]
-    match action {
-        PowerAction::None => {}
-        PowerAction::Suspend => {
-                crate::os::execute_power_action(PowerAction::Suspend);
-        }
-        PowerAction::PowerOff => {
-                crate::os::execute_power_action(PowerAction::PowerOff);
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    let _ = action;
 }

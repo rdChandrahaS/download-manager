@@ -43,6 +43,8 @@ pub enum RpcRequest {
         #[serde(default)]
         headers: HashMap<String, String>,
         referer: Option<String>,
+        #[serde(default)]
+        proxy_url: Option<String>,
     },
     AddMuxed {
         video_url: String,
@@ -52,6 +54,8 @@ pub enum RpcRequest {
         #[serde(default)]
         headers: HashMap<String, String>,
         referer: Option<String>,
+        #[serde(default)]
+        proxy_url: Option<String>,
     },
     AddHls {
         url: String,
@@ -59,11 +63,15 @@ pub enum RpcRequest {
         #[serde(default)]
         headers: HashMap<String, String>,
         referer: Option<String>,
+        #[serde(default)]
+        proxy_url: Option<String>,
     },
     AddBatch {
         pattern_or_urls: String,
         connections: usize,
         start_immediately: bool,
+        #[serde(default)]
+        proxy_url: Option<String>,
     },
     RefreshUrl {
         id: i64,
@@ -72,6 +80,8 @@ pub enum RpcRequest {
         headers: HashMap<String, String>,
         referer: Option<String>,
         connections: usize,
+        #[serde(default)]
+        proxy_url: Option<String>,
     },
     GetQueueStatus,
     SetQueueConfig {
@@ -85,9 +95,13 @@ pub enum RpcRequest {
         same_domain: bool,
         extensions: Vec<String>,
         max_pages: usize,
+        #[serde(default)]
+        proxy_url: Option<String>,
     },
     ResolveMedia {
         url: String,
+        #[serde(default)]
+        proxy_url: Option<String>,
     },
     Pause {
         id: i64,
@@ -96,6 +110,8 @@ pub enum RpcRequest {
         id: i64,
         connections: usize,
         limit_kbps: Option<u64>,
+        #[serde(default)]
+        proxy_url: Option<String>,
     },
     SetLimit {
         id: Option<i64>,

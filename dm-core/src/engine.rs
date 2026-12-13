@@ -4,13 +4,13 @@ use crate::models::{
     DownloadStatus, LiveSegment, ProbeInfo, SegmentSnapshot, SegmentState, TaskProgress,
 };
 use crate::storage::DiskWriter;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONNECTION, CONTENT_DISPOSITION,
     CONTENT_LENGTH, CONTENT_RANGE, ETAG, RANGE, REFERER, RETRY_AFTER,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Proxy, StatusCode};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
@@ -47,10 +47,20 @@ enum WorkerEvent {
 pub struct DownloadEngine {
     client: Client,
     db: Database,
+    force_ipv4: bool,
 }
 
 impl DownloadEngine {
     pub fn new(db: Database, force_ipv4: bool) -> Result<Self> {
+        let client = Self::build_client(force_ipv4, None)?;
+        Ok(Self {
+            client,
+            db,
+            force_ipv4,
+        })
+    }
+
+    pub fn build_client(force_ipv4: bool, proxy_url: Option<&str>) -> Result<Client> {
         let mut builder = Client::builder()
             .user_agent(
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -64,10 +74,20 @@ impl DownloadEngine {
             builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         }
 
-        Ok(Self {
-            client: builder.build()?,
-            db,
-        })
+        if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let proxy =
+                Proxy::all(raw_proxy).with_context(|| format!("Invalid proxy URL: {}", raw_proxy))?;
+            builder = builder.proxy(proxy);
+        }
+
+        builder.build().context("Failed to build HTTP client")
+    }
+
+    fn client_for(&self, proxy_url: Option<&str>) -> Result<Client> {
+        match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Self::build_client(self.force_ipv4, Some(raw)),
+            None => Ok(self.client.clone()),
+        }
     }
 
     pub async fn probe(
@@ -75,26 +95,25 @@ impl DownloadEngine {
         url: &str,
         custom_headers: &HashMap<String, String>,
         referer: Option<&str>,
+        proxy_url: Option<&str>,
     ) -> Result<ProbeInfo> {
+        let client = self.client_for(proxy_url)?;
         let extra = build_header_map(custom_headers, referer);
         let mut last_err = None;
         let modes = [ProbeMode::RangeGet, ProbeMode::Head, ProbeMode::PlainGet];
 
         for (idx, mode) in modes.iter().enumerate() {
             let req = match mode {
-                ProbeMode::RangeGet => self
-                    .client
+                ProbeMode::RangeGet => client
                     .get(url)
                     .headers(extra.clone())
                     .header(RANGE, "bytes=0-0")
                     .header(CONNECTION, "close"),
-                ProbeMode::Head => self
-                    .client
+                ProbeMode::Head => client
                     .head(url)
                     .headers(extra.clone())
                     .header(CONNECTION, "close"),
-                ProbeMode::PlainGet => self
-                    .client
+                ProbeMode::PlainGet => client
                     .get(url)
                     .headers(extra.clone())
                     .header(CONNECTION, "close"),
@@ -176,6 +195,7 @@ impl DownloadEngine {
         Err(last_err.unwrap_or_else(|| anyhow!("Probe request failed")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_task(
         &self,
         download_id: i64,
@@ -184,8 +204,10 @@ impl DownloadEngine {
         global_limiter: RateLimiter,
         cancel: CancellationToken,
         event_tx: broadcast::Sender<TaskProgress>,
+        proxy_url: Option<&str>,
     ) -> Result<()> {
         let task = self.db.get_download(download_id)?;
+        let client = self.client_for(proxy_url)?;
         let custom_headers: HashMap<String, String> = task
             .headers_json
             .as_deref()
@@ -195,6 +217,7 @@ impl DownloadEngine {
 
         if task.supports_range {
             self.run_segmented(
+                client,
                 download_id,
                 max_connections.max(1),
                 extra_headers,
@@ -206,6 +229,7 @@ impl DownloadEngine {
             .await
         } else {
             self.run_single_stream(
+                client,
                 download_id,
                 &task.url,
                 &task.filepath,
@@ -220,8 +244,10 @@ impl DownloadEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_segmented(
         &self,
+        client: Client,
         download_id: i64,
         max_connections: usize,
         extra_headers: HeaderMap,
@@ -258,7 +284,7 @@ impl DownloadEngine {
         if let Some(first_seg) = pending_to_spawn.pop_front() {
             connecting_ids.insert(first_seg.id);
             spawn_worker(
-                self.client.clone(),
+                client.clone(),
                 task.url.clone(),
                 extra_headers.clone(),
                 writer.clone(),
@@ -300,7 +326,7 @@ impl DownloadEngine {
                         if let Some(next_seg) = pending_to_spawn.pop_front() {
                             connecting_ids.insert(next_seg.id);
                             spawn_worker(
-                                self.client.clone(),
+                                client.clone(),
                                 task.url.clone(),
                                 extra_headers.clone(),
                                 writer.clone(),
@@ -318,7 +344,7 @@ impl DownloadEngine {
                             )? {
                                 connecting_ids.insert(stolen.id);
                                 spawn_worker(
-                                    self.client.clone(),
+                                    client.clone(),
                                     task.url.clone(),
                                     extra_headers.clone(),
                                     writer.clone(),
@@ -384,7 +410,7 @@ impl DownloadEngine {
                                 if let Some(next_seg) = pending_to_spawn.pop_front() {
                                     connecting_ids.insert(next_seg.id);
                                     spawn_worker(
-                                        self.client.clone(),
+                                        client.clone(),
                                         task.url.clone(),
                                         extra_headers.clone(),
                                         writer.clone(),
@@ -402,7 +428,7 @@ impl DownloadEngine {
                                     )? {
                                         connecting_ids.insert(stolen.id);
                                         spawn_worker(
-                                            self.client.clone(),
+                                            client.clone(),
                                             task.url.clone(),
                                             extra_headers.clone(),
                                             writer.clone(),
@@ -607,6 +633,7 @@ impl DownloadEngine {
     #[allow(clippy::too_many_arguments)]
     async fn run_single_stream(
         &self,
+        client: Client,
         download_id: i64,
         url: &str,
         filepath: &str,
@@ -618,8 +645,7 @@ impl DownloadEngine {
         event_tx: broadcast::Sender<TaskProgress>,
     ) -> Result<()> {
         let writer = DiskWriter::open_or_create(filepath, total_size)?;
-        let resp = self
-            .client
+        let resp = client
             .get(url)
             .headers(extra_headers)
             .send()
@@ -1005,4 +1031,42 @@ pub fn format_bytes(bytes: u64) -> String {
         idx += 1;
     }
     format!("{:.2} {}", val, UNITS[idx])
+}
+
+pub fn apply_request_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &HashMap<String, String>,
+    referer: Option<&str>,
+) -> Result<reqwest::RequestBuilder> {
+    let mut map = HeaderMap::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("referer") || k.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            map.insert(name, val);
+        }
+    }
+    if let Some(ref_url) = referer.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = HeaderValue::from_str(ref_url) {
+            map.insert(REFERER, val);
+        }
+    }
+    if !map.is_empty() {
+        req = req.headers(map);
+    }
+    Ok(req)
+}
+
+pub async fn head_or_get_probe(
+    client: &Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+    referer: Option<&str>,
+) -> Result<reqwest::Response> {
+    let req = apply_request_headers(client.get(url), headers, referer)?;
+    Ok(req.send().await?)
 }

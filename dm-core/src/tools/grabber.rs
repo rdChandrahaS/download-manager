@@ -2,7 +2,6 @@ use crate::models::GrabbedFile;
 use anyhow::{anyhow, Result};
 use regex::Regex;
 use std::collections::{HashSet, VecDeque};
-use std::time::Duration;
 use url::Url;
 
 /// Crawls up to `max_depth` levels / `max_pages` HTML pages and collects links matching `extensions`.
@@ -12,6 +11,8 @@ pub async fn crawl_site(
     same_domain: bool,
     extensions: &[String],
     max_pages: usize,
+    force_ipv4: bool,
+    proxy_url: Option<&str>,
 ) -> Result<(Vec<GrabbedFile>, usize)> {
     let seed = Url::parse(start_url).map_err(|e| anyhow!("Invalid start URL: {}", e))?;
     let seed_host = seed.host_str().unwrap_or("").to_lowercase();
@@ -22,10 +23,7 @@ pub async fn crawl_site(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()?;
+    let client = crate::http_client::build_http_client(force_ipv4, proxy_url)?;
 
     let attr_re = Regex::new(r#"(?i)(?:href|src)\s*=\s*["']([^"'#]+)["']"#).unwrap();
 

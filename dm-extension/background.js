@@ -4,6 +4,7 @@ const DEFAULT_SETTINGS = {
   showOverlays: true,
   interceptDownloads: true,
   minImageSize: 160,
+  proxyUrl: "",
   extensions: ["mp4", "mkv", "webm", "mp3", "m4a", "flac", "zip", "rar", "7z", "iso", "deb", "exe", "pdf"],
 };
 
@@ -19,6 +20,11 @@ chrome.storage.onChanged.addListener((changes) => {
 
 const tabState = new Map();
 const recentHeaders = new Map();
+
+function getActiveProxyUrl() {
+  const p = typeof settings.proxyUrl === "string" ? settings.proxyUrl.trim() : "";
+  return p.length > 0 ? p : null;
+}
 
 function getTab(tabId) {
   if (!tabState.has(tabId)) {
@@ -109,7 +115,11 @@ async function maybeResolveYouTube(tabId, pageUrl) {
   st.audios = [];
 
   try {
-    const resp = await sendToDaemon({ method: "resolve_media", url: pageUrl });
+    const resp = await sendToDaemon({
+      method: "resolve_media",
+      url: pageUrl,
+      proxy_url: getActiveProxyUrl(),
+    });
     if (getTab(tabId).resolvedKey !== vid) return; // user navigated away while resolving
     if (resp?.type === "resolved_media" && Array.isArray(resp.items)) {
       st.items.clear();
@@ -162,21 +172,23 @@ chrome.downloads.onCreated.addListener(async (dlItem) => {
       limit_kbps: 0,
       headers,
       referer: dlItem.referrer || null,
+      proxy_url: getActiveProxyUrl(),
     });
   } catch {}
 });
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
-    if (details.tabId < 0) return;
-    const hdrs = {};
+    if (details.tabId < 0 || !details.url || !details.url.startsWith("http")) return;
+    const headers = {};
     for (const h of details.requestHeaders || []) {
-      const low = h.name.toLowerCase();
-      if (low === "referer" || low === "user-agent" || low === "origin" || low === "authorization") {
-        hdrs[h.name] = h.value;
+      if (!h.name) continue;
+      const lower = h.name.toLowerCase();
+      if (lower === "referer" || lower === "user-agent" || lower === "origin" || lower === "authorization") {
+        headers[h.name] = h.value || "";
       }
     }
-    recentHeaders.set(details.url, hdrs);
+    recentHeaders.set(details.url, headers);
     if (recentHeaders.size > 600) {
       recentHeaders.delete(recentHeaders.keys().next().value);
     }
@@ -456,6 +468,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         .slice(0, 90);
       const tag = item.resolution ? `_${item.resolution.replace(/\s+/g, "")}` : "";
       const filename = `${baseTitle}${tag}.${ext}`;
+      const proxyUrl = getActiveProxyUrl();
 
       let rpc;
       if (item.kind === "muxed" && item.audioUrl) {
@@ -467,6 +480,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           connections: 8,
           headers,
           referer: pageUrl,
+          proxy_url: proxyUrl,
         };
       } else if (item.kind === "hls") {
         rpc = {
@@ -475,6 +489,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           filename,
           headers,
           referer: pageUrl,
+          proxy_url: proxyUrl,
         };
       } else {
         rpc = {
@@ -486,6 +501,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           limit_kbps: 0,
           headers,
           referer: pageUrl,
+          proxy_url: proxyUrl,
         };
       }
 

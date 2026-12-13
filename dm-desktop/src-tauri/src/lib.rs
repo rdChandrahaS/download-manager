@@ -1,9 +1,10 @@
 mod os_platform;
 
 use os_platform::{
-    get_autostart_enabled, install_bridge, is_daemon_reachable, open_target_path, open_url,
-    resolve_sidecar, set_autostart_enabled, spawn_command, stop_sidecars, WINDOWS_PIPE_NAME,
+    get_autostart_enabled, install_bridge, is_daemon_reachable, open_target_path, open_url, resolve_sidecar, set_autostart_enabled, spawn_command, stop_sidecars,
 };
+#[cfg(windows)]
+use os_platform::WINDOWS_PIPE_NAME;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
@@ -169,6 +170,7 @@ async fn add_download(
     filename: Option<String>,
     connections: usize,
     limit_kbps: u64,
+    proxy_url: Option<String>,
 ) -> Result<Value, String> {
     rpc_call(json!({
         "method": "add",
@@ -178,7 +180,8 @@ async fn add_download(
         "connections": connections,
         "limit_kbps": limit_kbps,
         "headers": HashMap::<String, String>::new(),
-        "referer": null
+        "referer": null,
+        "proxy_url": proxy_url
     }))
     .await
 }
@@ -188,12 +191,14 @@ async fn add_batch(
     pattern_or_urls: String,
     connections: usize,
     start_immediately: bool,
+    proxy_url: Option<String>,
 ) -> Result<Value, String> {
     rpc_call(json!({
         "method": "add_batch",
         "pattern_or_urls": pattern_or_urls,
         "connections": connections,
-        "start_immediately": start_immediately
+        "start_immediately": start_immediately,
+        "proxy_url": proxy_url
     }))
     .await
 }
@@ -204,6 +209,7 @@ async fn refresh_download_url(
     new_url: String,
     referer: Option<String>,
     connections: usize,
+    proxy_url: Option<String>,
 ) -> Result<Value, String> {
     rpc_call(json!({
         "method": "refresh_url",
@@ -211,7 +217,8 @@ async fn refresh_download_url(
         "new_url": new_url,
         "headers": HashMap::<String, String>::new(),
         "referer": referer,
-        "connections": connections
+        "connections": connections,
+        "proxy_url": proxy_url
     }))
     .await
 }
@@ -257,6 +264,7 @@ async fn site_grab(
     same_domain: bool,
     extensions: Vec<String>,
     max_pages: usize,
+    proxy_url: Option<String>,
 ) -> Result<Value, String> {
     rpc_call(json!({
         "method": "site_grab",
@@ -264,7 +272,8 @@ async fn site_grab(
         "max_depth": max_depth,
         "same_domain": same_domain,
         "extensions": extensions,
-        "max_pages": max_pages
+        "max_pages": max_pages,
+        "proxy_url": proxy_url
     }))
     .await
 }
@@ -279,12 +288,14 @@ async fn resume_download(
     id: i64,
     connections: usize,
     limit_kbps: Option<u64>,
+    proxy_url: Option<String>,
 ) -> Result<Value, String> {
     rpc_call(json!({
         "method": "resume",
         "id": id,
         "connections": connections,
-        "limit_kbps": limit_kbps
+        "limit_kbps": limit_kbps,
+        "proxy_url": proxy_url
     }))
     .await
 }

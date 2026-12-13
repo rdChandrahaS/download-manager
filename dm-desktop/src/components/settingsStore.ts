@@ -1,96 +1,80 @@
-export interface SiteLogin {
-  site: string;
-  username: string;
-  password: string;
-}
+import { getFileCategory } from "../utils/format";
 
 export interface AppSettings {
   theme: "dark" | "light";
-  // General
-  autoClipboard: boolean;
-  browsers: Record<string, boolean>;
-  // File Types
-  fileTypes: string;
-  excludeSites: string;
-  // Save to
-  categoryPaths: Record<string, string>;
-  // Downloads
-  showConfirmDialog: boolean;
-  duplicateAction: "rename" | "overwrite" | "skip";
-  // Connection
   defaultConnections: number;
-  defaultSpeedLimit: number;
-  forceIpv4: boolean;
-  // Proxy / Socks
-  proxyMode: "none" | "http" | "socks5";
-  proxyHost: string;
-  proxyPort: string;
-  proxyUser: string;
-  proxyPass: string;
-  // Sites Logins
-  siteLogins: SiteLogin[];
-  // Sounds
-  soundOnComplete: boolean;
-  soundOnFail: boolean;
-  soundOnQueueDone: boolean;
+  proxyUrl: string;
+  categoryPaths: Record<string, string>;
 }
 
-export const DEFAULT_SETTINGS: AppSettings = {
-  theme: "dark",
-  autoClipboard: false,
-  browsers: {
-    "Google Chrome": true,
-    "Brave Browser": true,
-    Chromium: true,
-    "Microsoft Edge": true,
-    "Mozilla Firefox": false,
-  },
-  fileTypes:
-    "3GP 7Z AAC ACE AIF ARJ ASF AVI BIN BZ2 DEB EXE GZ GZIP IMG ISO M4A M4V MKV MOV MP3 MP4 MPEG MPG MSI OGG PDF PPT PPTX RAR RPM TAR WAV WEBM WMV ZIP",
-  excludeSites: "",
-  categoryPaths: {
-    General: "~/Downloads",
-    Compressed: "~/Downloads/Compressed",
-    Documents: "~/Downloads/Documents",
-    Music: "~/Downloads/Music",
-    Programs: "~/Downloads/Programs",
-    Video: "~/Downloads/Video",
-    Images: "~/Downloads/Images",
-  },
-  showConfirmDialog: true,
-  duplicateAction: "rename",
-  defaultConnections: 8,
-  defaultSpeedLimit: 0,
-  forceIpv4: true,
-  proxyMode: "none",
-  proxyHost: "",
-  proxyPort: "",
-  proxyUser: "",
-  proxyPass: "",
-  siteLogins: [],
-  soundOnComplete: true,
-  soundOnFail: true,
-  soundOnQueueDone: true,
-};
+const STORAGE_KEY = "dm_core_settings";
 
-const STORAGE_KEY = "dm_core_settings_v1";
+const DEFAULT_SETTINGS: AppSettings = {
+  theme: "dark",
+  defaultConnections: 8,
+  proxyUrl: "",
+  categoryPaths: {
+    video: "",
+    audio: "",
+    compressed: "",
+    programs: "",
+    documents: "",
+    images: "",
+  },
+};
 
 export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
-    const parsed = JSON.parse(raw);
+    if (!raw) {
+      return { ...DEFAULT_SETTINGS, categoryPaths: { ...DEFAULT_SETTINGS.categoryPaths } };
+    }
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
     return {
-      ...DEFAULT_SETTINGS,
-      ...parsed,
-      browsers: { ...DEFAULT_SETTINGS.browsers, ...(parsed.browsers || {}) },
-      categoryPaths: { ...DEFAULT_SETTINGS.categoryPaths, ...(parsed.categoryPaths || {}) },
+      theme: parsed.theme === "light" ? "light" : "dark",
+      defaultConnections:
+        typeof parsed.defaultConnections === "number" && parsed.defaultConnections >= 1
+          ? Math.min(32, parsed.defaultConnections)
+          : DEFAULT_SETTINGS.defaultConnections,
+      proxyUrl: typeof parsed.proxyUrl === "string" ? parsed.proxyUrl : "",
+      categoryPaths: {
+        ...DEFAULT_SETTINGS.categoryPaths,
+        ...(parsed.categoryPaths || {}),
+      },
     };
   } catch {
-    return DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS, categoryPaths: { ...DEFAULT_SETTINGS.categoryPaths } };
   }
 }
 
-export function saveSettings(s: AppSettings): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+export function saveSettings(settings: AppSettings): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota or restricted-context errors
+  }
+}
+
+export function resolveCategoryOutputDir(
+  targetNameOrUrl: string,
+  settings: AppSettings,
+  explicitOutput?: string | null
+): string | null {
+  if (explicitOutput && explicitOutput.trim()) {
+    return explicitOutput.trim();
+  }
+  const cat = getFileCategory(targetNameOrUrl);
+  if (cat !== "all") {
+    const mapped = settings.categoryPaths[cat];
+    if (mapped && mapped.trim()) {
+      return mapped.trim();
+    }
+  }
+  return null;
+}
+
+export function normalizeProxyUrl(proxyUrl: string | undefined | null): string | null {
+  if (!proxyUrl) return null;
+  const trimmed = proxyUrl.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }

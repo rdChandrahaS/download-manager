@@ -3,7 +3,7 @@ use crate::ipc::{RpcRequest, RpcResponse};
 use crate::manager::DownloadManager;
 use crate::tools::grabber;
 use anyhow::Result;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, AsyncRead, AsyncWrite};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 #[cfg(unix)]
 use crate::ipc::default_socket_path;
@@ -25,16 +25,16 @@ pub async fn run_daemon(force_ipv4: bool, global_limit_kbps: u64) -> Result<()> 
     manager.start_scheduler_loop();
 
     #[cfg(unix)]
-    run_unix_daemon(manager).await?;
+    run_unix_daemon(manager, force_ipv4).await?;
 
     #[cfg(windows)]
-    run_windows_daemon(manager).await?;
+    run_windows_daemon(manager, force_ipv4).await?;
 
     Ok(())
 }
 
 #[cfg(unix)]
-async fn run_unix_daemon(manager: DownloadManager) -> Result<()> {
+async fn run_unix_daemon(manager: DownloadManager, force_ipv4: bool) -> Result<()> {
     let sock_path = default_socket_path()?;
     if sock_path.exists() {
         std::fs::remove_file(&sock_path)?;
@@ -62,7 +62,7 @@ async fn run_unix_daemon(manager: DownloadManager) -> Result<()> {
                     Ok((stream, _)) => {
                         let mgr = manager.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_client(stream, mgr).await {
+                            if let Err(e) = handle_client(stream, mgr, force_ipv4).await {
                                 eprintln!("IPC client error: {}", e);
                             }
                         });
@@ -80,7 +80,7 @@ async fn run_unix_daemon(manager: DownloadManager) -> Result<()> {
 }
 
 #[cfg(windows)]
-async fn run_windows_daemon(manager: DownloadManager) -> Result<()> {
+async fn run_windows_daemon(manager: DownloadManager, force_ipv4: bool) -> Result<()> {
     let pipe_name = default_pipe_name();
     let mut server: NamedPipeServer = ServerOptions::new()
         .first_pipe_instance(true)
@@ -102,7 +102,7 @@ async fn run_windows_daemon(manager: DownloadManager) -> Result<()> {
                         server = ServerOptions::new().create(pipe_name)?;
                         let mgr = manager.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_client(client_pipe, mgr).await {
+                            if let Err(e) = handle_client(client_pipe, mgr, force_ipv4).await {
                                 eprintln!("IPC client error: {}", e);
                             }
                         });
@@ -121,7 +121,7 @@ async fn run_windows_daemon(manager: DownloadManager) -> Result<()> {
     Ok(())
 }
 
-async fn handle_client<IO>(stream: IO, manager: DownloadManager) -> Result<()>
+async fn handle_client<IO>(stream: IO, manager: DownloadManager, force_ipv4: bool) -> Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
@@ -178,11 +178,12 @@ where
             limit_kbps,
             headers,
             referer,
+            proxy_url,
         } => match manager
-            .add_download(url, output, filename, connections, limit_kbps, headers, referer)
+            .add_download(url, output, filename, connections, limit_kbps, headers, referer, proxy_url)
             .await
         {
-            Ok(r) => r,
+            Ok(resp) => resp,
             Err(e) => RpcResponse::Error {
                 message: format!("{:#}", e),
             },
@@ -194,11 +195,12 @@ where
             connections,
             headers,
             referer,
+            proxy_url,
         } => match manager
-            .add_muxed(video_url, audio_url, filename, connections, headers, referer)
+            .add_muxed(video_url, audio_url, filename, connections, headers, referer, proxy_url)
             .await
         {
-            Ok(r) => r,
+            Ok(resp) => resp,
             Err(e) => RpcResponse::Error {
                 message: format!("{:#}", e),
             },
@@ -208,7 +210,11 @@ where
             filename,
             headers,
             referer,
-        } => match manager.add_hls(url, filename, headers, referer).await {
+            proxy_url,
+        } => match manager
+            .add_hls(url, filename, headers, referer, proxy_url)
+            .await
+        {
             Ok(r) => r,
             Err(e) => RpcResponse::Error {
                 message: format!("{:#}", e),
@@ -218,11 +224,12 @@ where
             pattern_or_urls,
             connections,
             start_immediately,
+            proxy_url,
         } => match manager
-            .add_batch(pattern_or_urls, connections, start_immediately)
+            .add_batch(pattern_or_urls, connections, start_immediately, proxy_url)
             .await
         {
-            Ok(r) => r,
+            Ok(resp) => resp,
             Err(e) => RpcResponse::Error {
                 message: format!("{:#}", e),
             },
@@ -233,11 +240,12 @@ where
             headers,
             referer,
             connections,
+            proxy_url,
         } => match manager
-            .refresh_url(id, new_url, headers, referer, connections)
+            .refresh_url(id, new_url, headers, referer, connections, proxy_url)
             .await
         {
-            Ok(r) => r,
+            Ok(resp) => resp,
             Err(e) => RpcResponse::Error {
                 message: format!("{:#}", e),
             },
@@ -272,7 +280,18 @@ where
             same_domain,
             extensions,
             max_pages,
-        } => match grabber::crawl_site(&url, max_depth, same_domain, &extensions, max_pages).await {
+            proxy_url,
+        } => match grabber::crawl_site(
+            &url,
+            max_depth,
+            same_domain,
+            &extensions,
+            max_pages,
+            force_ipv4,
+            proxy_url.as_deref(),
+        )
+        .await
+        {
             Ok((files, pages_scanned)) => RpcResponse::GrabResult {
                 files,
                 pages_scanned,
@@ -281,12 +300,15 @@ where
                 message: format!("{:#}", e),
             },
         },
-        RpcRequest::ResolveMedia { url } => match crate::muxer::resolve_media(&url).await {
-            Ok((title, items)) => RpcResponse::ResolvedMedia { title, items },
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
+        RpcRequest::ResolveMedia { url, proxy_url } => {
+            let _ = proxy_url;
+            match crate::muxer::resolve_media(&url).await {
+                Ok((title, items)) => RpcResponse::ResolvedMedia { title, items },
+                Err(e) => RpcResponse::Error {
+                    message: format!("{:#}", e),
+                },
+            }
+        }
         RpcRequest::Pause { id } => match manager.pause(id).await {
             Ok(r) => r,
             Err(e) => RpcResponse::Error {
@@ -297,7 +319,8 @@ where
             id,
             connections,
             limit_kbps,
-        } => match manager.resume(id, connections, limit_kbps).await {
+            proxy_url,
+        } => match manager.resume(id, connections, limit_kbps, proxy_url).await {
             Ok(r) => r,
             Err(e) => RpcResponse::Error {
                 message: format!("{:#}", e),

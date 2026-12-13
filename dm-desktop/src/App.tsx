@@ -1,284 +1,77 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import {
-  Download,
-  Pause,
-  Play,
-  Trash2,
-  Plus,
-  FolderOpen,
-  Gauge,
-  RefreshCw,
-  FileVideo,
-  FileAudio,
-  FileArchive,
-  FileText,
-  Image as ImageIcon,
-  Cpu,
-  Layers,
-  CheckCircle2,
-  AlertCircle,
-  Clock,
-  Wifi,
-  WifiOff,
-  Settings,
-  ListPlus,
-  Globe,
-  CalendarClock,
-  Link2,
-  ExternalLink,
-  Sun,
-  Moon,
-  OctagonX,
-  CheckCheck,
-  X,
-} from "lucide-react";
-import { FileIcon } from "./components/FileIcon";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { AlertCircle, CheckCircle2, Wifi, WifiOff } from "lucide-react";
 import { DownloadConfirmModal } from "./components/DownloadConfirmModal";
+import { DownloadsTable } from "./components/DownloadsTable";
+import { InspectorPanel } from "./components/InspectorPanel";
+import { BatchModal } from "./components/modals/BatchModal";
+import { QueueModal } from "./components/modals/QueueModal";
+import { RefreshUrlModal } from "./components/modals/RefreshUrlModal";
+import { SiteGrabModal } from "./components/modals/SiteGrabModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { loadSettings, saveSettings, type AppSettings } from "./components/settingsStore";
+import { Sidebar } from "./components/Sidebar";
+import { Toolbar } from "./components/Toolbar";
+import { useDownloadEngine } from "./hooks/useDownloadEngine";
+import type { CategoryKey } from "./types/download";
+import { basename, formatBytes, getFileCategory } from "./utils/format";
 import "./App.css";
-
-type DownloadStatus = "QUEUED" | "DOWNLOADING" | "PAUSED" | "COMPLETED" | "FAILED";
-type CategoryKey =
-  | "all"
-  | "downloading"
-  | "queued"
-  | "unfinished"
-  | "completed"
-  | "video"
-  | "audio"
-  | "compressed"
-  | "programs"
-  | "documents"
-  | "images";
-
-interface TaskSummary {
-  id: number;
-  url: string;
-  filepath: string;
-  total_size: number | null;
-  downloaded_bytes: number;
-  supports_range: boolean;
-  etag: string | null;
-  referer: string | null;
-  status: DownloadStatus;
-}
-
-interface SegmentSnapshot {
-  id: number;
-  start: number;
-  current: number;
-  end: number;
-  state: "pending" | "connecting" | "downloading" | "done";
-}
-
-interface TaskProgress {
-  download_id: number;
-  filepath: string;
-  status: DownloadStatus;
-  downloaded_bytes: number;
-  total_size: number | null;
-  speed_bps: number;
-  eta_secs: number | null;
-  streaming_conns: number;
-  connecting_conns: number;
-  max_conns: number;
-  segments: SegmentSnapshot[];
-}
-
-interface ServiceHealth {
-  daemon: boolean;
-  extractor: boolean;
-}
-
-interface QueueState {
-  running: boolean;
-  queued_count: number;
-  active_count: number;
-  config: {
-    max_concurrent: number;
-    start_time: string | null;
-    stop_time: string | null;
-    power_action: "none" | "suspend" | "power_off";
-  };
-}
-
-interface GrabbedFile {
-  url: string;
-  filename: string;
-  ext: string;
-}
-
-function basename(path: string): string {
-  const parts = path.split(/[\\/]/);
-  return parts[parts.length - 1] || path;
-}
-
-function getFileCategory(filepath: string): CategoryKey {
-  const ext = filepath.split(".").pop()?.toLowerCase() || "";
-  if (["mp4", "mkv", "webm", "avi", "mov", "flv", "ts"].includes(ext)) return "video";
-  if (["mp3", "m4a", "flac", "wav", "ogg", "aac", "opus"].includes(ext)) return "audio";
-  if (["zip", "rar", "7z", "tar", "gz", "xz", "bz2"].includes(ext)) return "compressed";
-  if (["deb", "rpm", "appimage", "exe", "msi", "dmg", "sh", "bin", "iso"].includes(ext)) return "programs";
-  if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv"].includes(ext)) return "documents";
-  if (["jpg", "jpeg", "png", "webp", "gif", "svg", "bmp"].includes(ext)) return "images";
-  return "all";
-}
-
-function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined) return "Unknown";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let val = bytes;
-  let i = 0;
-  while (val >= 1024 && i < units.length - 1) {
-    val /= 1024;
-    i++;
-  }
-  return `${val.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
-}
-
-function formatEta(secs: number | null | undefined): string {
-  if (!secs || secs <= 0) return "--";
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = secs % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
-}
 
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
-  const [tasks, setTasks] = useState<TaskSummary[]>([]);
-  const [liveMap, setLiveMap] = useState<Record<number, TaskProgress>>({});
-  const [daemonOnline, setDaemonOnline] = useState<boolean>(false);
-  const [extractorOnline, setExtractorOnline] = useState<boolean>(false);
-  const [queueState, setQueueState] = useState<QueueState | null>(null);
   const [category, setCategory] = useState<CategoryKey>("all");
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [search, setSearch] = useState("");
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
 
-  // Modals
   const [addOpen, setAddOpen] = useState(false);
-  const [setupOpen, setSetupOpen] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-
-  // Batch modal
   const [batchOpen, setBatchOpen] = useState(false);
-  const [batchText, setBatchText] = useState("");
-  const [batchStartNow, setBatchStartNow] = useState(true);
-
-  // Queue Scheduler modal
   const [queueOpen, setQueueOpen] = useState(false);
-  const [qMaxConc, setQMaxConc] = useState(2);
-  const [qStartTime, setQStartTime] = useState("");
-  const [qStopTime, setQStopTime] = useState("");
-  const [qPower, setQPower] = useState<"none" | "suspend" | "power_off">("none");
-
-  // Expired-Link Refresh modal
   const [refreshOpen, setRefreshOpen] = useState(false);
-  const [refreshUrlInput, setRefreshUrlInput] = useState("");
-
-  // Site Grabber modal
   const [grabOpen, setGrabOpen] = useState(false);
-  const [grabUrl, setGrabUrl] = useState("");
-  const [grabDepth, setGrabDepth] = useState(2);
-  const [grabExts, setGrabExts] = useState("pdf, zip, jpg, png, mp4, mp3");
-  const [grabSameDomain, setGrabSameDomain] = useState(true);
-  const [grabbing, setGrabbing] = useState(false);
-  const [grabbedFiles, setGrabbedFiles] = useState<GrabbedFile[]>([]);
-  const [grabSelected, setGrabSelected] = useState<Record<string, boolean>>({});
-  const [grabPagesScanned, setGrabPagesScanned] = useState(0);
-
-  // Global speed limiter & autostart
+  const [setupOpen, setSetupOpen] = useState(false);
   const [globalLimit, setGlobalLimit] = useState("0");
-  const [autostart, setAutostart] = useState(false);
 
   const showToast = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
     setTimeout(() => setToast(null), 3500);
   }, []);
 
+  const clearSelection = useCallback(() => {
+    setSelectedId(null);
+  }, []);
+
+  const {
+    tasks,
+    liveMap,
+    daemonOnline,
+    extractorOnline,
+    queueState,
+    autostart,
+    refreshList,
+    startNow,
+    downloadLater,
+    addBatch,
+    saveQueueConfig,
+    toggleQueueRun,
+    refreshUrl,
+    scanSite,
+    queueGrabbedUrls,
+    pauseTask,
+    stopAllTasks,
+    deleteCompletedTasks,
+    resumeTask,
+    removeTask,
+    applyGlobalLimit,
+    openPath,
+    openExternalUrl,
+    linkBrowser,
+    toggleAutostart,
+  } = useDownloadEngine(settings, selectedId, clearSelection, showToast);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", settings.theme);
     saveSettings(settings);
   }, [settings]);
-
-  const refreshList = useCallback(async () => {
-    const [listRes, healthRes, queueRes] = await Promise.allSettled([
-      invoke<TaskSummary[]>("list_downloads"),
-      invoke<ServiceHealth>("get_service_health"),
-      invoke<QueueState>("get_queue_status"),
-    ]);
-
-    if (healthRes.status === "fulfilled") {
-      setDaemonOnline(healthRes.value.daemon);
-      setExtractorOnline(healthRes.value.extractor);
-    } else {
-      setDaemonOnline(false);
-      setExtractorOnline(false);
-    }
-
-    if (listRes.status === "fulfilled") {
-      setTasks(listRes.value);
-      setDaemonOnline(true);
-    }
-
-    if (queueRes.status === "fulfilled") {
-      setQueueState(queueRes.value);
-    }
-  }, []);
-
-  useEffect(() => {
-    invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    refreshList();
-    const poll = setInterval(refreshList, 3500);
-
-    const unlistenStatus = listen<boolean>("dm-daemon-status", (ev) => {
-      setDaemonOnline(ev.payload);
-      if (ev.payload) refreshList();
-    });
-
-    const unlistenProgress = listen<TaskProgress>("dm-progress", (ev) => {
-      const p = ev.payload;
-      setDaemonOnline(true);
-      setLiveMap((prev) => ({ ...prev, [p.download_id]: p }));
-
-      if (p.status !== "DOWNLOADING") {
-        refreshList();
-      } else {
-        setTasks((prev) => {
-          const exists = prev.some((t) => t.id === p.download_id);
-          if (!exists) {
-            refreshList();
-            return prev;
-          }
-          return prev.map((t) =>
-            t.id === p.download_id
-              ? {
-                  ...t,
-                  status: p.status,
-                  downloaded_bytes: p.downloaded_bytes,
-                  total_size: p.total_size ?? t.total_size,
-                }
-              : t
-          );
-        });
-      }
-    });
-
-    return () => {
-      clearInterval(poll);
-      unlistenStatus.then((f) => f());
-      unlistenProgress.then((f) => f());
-    };
-  }, [refreshList]);
 
   const visibleTasks = useMemo(() => {
     return tasks.filter((t) => {
@@ -344,636 +137,65 @@ export default function App() {
     }));
   }
 
-  function openQueueModal() {
-    if (queueState) {
-      setQMaxConc(queueState.config.max_concurrent);
-      setQStartTime(queueState.config.start_time || "");
-      setQStopTime(queueState.config.stop_time || "");
-      setQPower(queueState.config.power_action);
-    }
-    setQueueOpen(true);
-  }
-
-  async function handleConfirmStartNow(payload: {
-    url: string;
-    output: string | null;
-    filename: string | null;
-    connections: number;
-    limitKbps: number;
-  }) {
-    try {
-      await invoke("add_download", {
-        url: payload.url,
-        output: payload.output,
-        filename: payload.filename,
-        connections: payload.connections,
-        limitKbps: payload.limitKbps,
-      });
-      showToast("Download started in dm-core");
-      refreshList();
-    } catch (err) {
-      showToast(String(err), true);
-      throw err;
-    }
-  }
-
-  async function handleConfirmDownloadLater(url: string) {
-    try {
-      await invoke("add_batch", {
-        patternOrUrls: url,
-        connections: settings.defaultConnections,
-        startImmediately: false,
-      });
-      showToast("Added to Queue (Download Later)");
-      refreshList();
-    } catch (err) {
-      showToast(String(err), true);
-      throw err;
-    }
-  }
-
-  async function handleBatchSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!batchText.trim()) return;
-    setSubmitting(true);
-    try {
-      const resp = await invoke<{ message?: string }>("add_batch", {
-        patternOrUrls: batchText,
-        connections: settings.defaultConnections,
-        startImmediately: batchStartNow,
-      });
-      setBatchOpen(false);
-      setBatchText("");
-      showToast(resp.message || "Batch queued");
-      refreshList();
-    } catch (err) {
-      showToast(String(err), true);
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleSaveQueueConfig(e: React.FormEvent) {
-    e.preventDefault();
-    try {
-      const qs = await invoke<QueueState>("set_queue_config", {
-        maxConcurrent: qMaxConc,
-        startTime: qStartTime.trim() || null,
-        stopTime: qStopTime.trim() || null,
-        powerAction: qPower,
-      });
-      setQueueState(qs);
-      showToast("Queue schedule saved");
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handleToggleQueueRun() {
-    try {
-      const cmd = queueState?.running ? "stop_queue" : "start_queue";
-      const qs = await invoke<QueueState>(cmd);
-      setQueueState(qs);
-      showToast(qs.running ? "Queue started" : "Queue stopped");
-      refreshList();
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handleRefreshUrlSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!selectedTask || !refreshUrlInput.trim()) return;
-    setSubmitting(true);
-    try {
-      const resp = await invoke<{ message?: string }>("refresh_download_url", {
-        id: selectedTask.id,
-        newUrl: refreshUrlInput.trim(),
-        referer: selectedTask.referer,
-        connections: settings.defaultConnections,
-      });
-      setRefreshOpen(false);
-      setRefreshUrlInput("");
-      showToast(resp.message || "Link refreshed & resuming");
-      refreshList();
-    } catch (err) {
-      showToast(String(err), true);
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleSiteGrabScan(e: React.FormEvent) {
-    e.preventDefault();
-    if (!grabUrl.trim()) return;
-    setGrabbing(true);
-    setGrabbedFiles([]);
-    setGrabSelected({});
-    try {
-      const exts = grabExts
-        .split(/[\s,;]+/)
-        .map((s) => s.trim().replace(/^\.+/, "").toLowerCase())
-        .filter(Boolean);
-      const res = await invoke<{ files: GrabbedFile[]; pages_scanned: number }>("site_grab", {
-        url: grabUrl.trim(),
-        maxDepth: grabDepth,
-        sameDomain: grabSameDomain,
-        extensions: exts,
-        maxPages: 30,
-      });
-      setGrabbedFiles(res.files || []);
-      setGrabPagesScanned(res.pages_scanned || 0);
-      const allSel: Record<string, boolean> = {};
-      for (const f of res.files || []) allSel[f.url] = true;
-      setGrabSelected(allSel);
-      if (!(res.files || []).length) {
-        showToast(`Scanned ${res.pages_scanned} pages — no matching files found`);
-      }
-    } catch (err) {
-      showToast(String(err), true);
-    } finally {
-      setGrabbing(false);
-    }
-  }
-
-  async function handleQueueGrabbedFiles() {
-    const urls = grabbedFiles.filter((f) => grabSelected[f.url]).map((f) => f.url);
-    if (!urls.length) return;
-    try {
-      const resp = await invoke<{ message?: string }>("add_batch", {
-        patternOrUrls: urls.join("\n"),
-        connections: settings.defaultConnections,
-        startImmediately: true,
-      });
-      setGrabOpen(false);
-      showToast(resp.message || `Queued ${urls.length} files`);
-      refreshList();
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handlePause(id: number) {
-    try {
-      await invoke("pause_download", { id });
-      showToast(`Paused task #${id}`);
-      refreshList();
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handleStopAll() {
-    const active = tasks.filter((t) => t.status === "DOWNLOADING");
-    if (!active.length) return;
-    await Promise.allSettled(active.map((t) => invoke("pause_download", { id: t.id })));
-    showToast(`Stopped ${active.length} active download(s)`);
-    refreshList();
-  }
-
-  async function handleDeleteCompleted() {
-    const done = tasks.filter((t) => t.status === "COMPLETED");
-    if (!done.length) return;
-    await Promise.allSettled(
-      done.map((t) => invoke("remove_download", { id: t.id, deleteFile: false }))
-    );
-    showToast(`Cleared ${done.length} completed item(s)`);
-    refreshList();
-  }
-
-  async function handleResume(id: number) {
-    try {
-      await invoke("resume_download", {
-        id,
-        connections: settings.defaultConnections,
-        limitKbps: null,
-      });
-      showToast(`Resumed task #${id}`);
-      refreshList();
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handleRemove(id: number, deleteFile: boolean) {
-    try {
-      await invoke("remove_download", { id, deleteFile });
-      if (selectedId === id) setSelectedId(null);
-      showToast(deleteFile ? `Deleted task #${id} & file` : `Removed task #${id}`);
-      refreshList();
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handleApplyGlobalLimit() {
-    const kbps = Math.max(0, parseInt(globalLimit || "0", 10) || 0);
-    try {
-      await invoke("set_speed_limit", { id: null, limitKbps: kbps });
-      showToast(kbps === 0 ? "Global speed unlimited" : `Global cap: ${kbps} KB/s`);
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handleOpenPath(path: string, folderOnly: boolean) {
-    try {
-      await invoke("open_path", { path, folderOnly });
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handleOpenExternalUrl(url: string) {
-    try {
-      await invoke("open_external_url", { url });
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handleLinkBrowser(extId: string) {
-    try {
-      const msg = await invoke<string>("install_browser_bridge", { extensionId: extId });
-      showToast(msg);
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  async function handleToggleAutostart(checked: boolean) {
-    try {
-      const res = await invoke<boolean>("set_autostart", { enabled: checked });
-      setAutostart(res);
-      showToast(res ? "Will start automatically on login" : "Autostart disabled");
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  }
-
-  function renderSegmentBar(live: TaskProgress) {
-    const total = live.total_size || 0;
-    if (total <= 0 || !live.segments.length) return null;
-    const BUCKETS = 64;
-    const cells: ("empty" | "done" | "active")[] = Array(BUCKETS).fill("empty");
-
-    for (const seg of live.segments) {
-      const sIdx = Math.floor((seg.start / total) * BUCKETS);
-      const cIdx = Math.min(BUCKETS - 1, Math.floor((seg.current / total) * BUCKETS));
-      for (let i = Math.max(0, sIdx); i < Math.min(BUCKETS, cIdx); i++) {
-        cells[i] = "done";
-      }
-      if (seg.state === "downloading" || seg.state === "connecting") {
-        if (cIdx >= 0 && cIdx < BUCKETS) cells[cIdx] = "active";
-      } else if (seg.state === "done" && cIdx >= 0 && cIdx < BUCKETS) {
-        cells[cIdx] = "done";
-      }
-    }
-
-    return (
-      <div className="seg-bar">
-        {cells.map((st, idx) => (
-          <div key={idx} className={`seg-cell seg-${st}`} />
-        ))}
-      </div>
-    );
-  }
-
-  const navItems: { key: CategoryKey; label: string; icon: ReactNode; section?: string }[] = [
-    { key: "all", label: "All Downloads", icon: <Layers size={15} />, section: "Status" },
-    { key: "downloading", label: "Downloading", icon: <Download size={15} /> },
-    { key: "queued", label: "Queued", icon: <CalendarClock size={15} /> },
-    { key: "unfinished", label: "Paused / Failed", icon: <Clock size={15} /> },
-    { key: "completed", label: "Completed", icon: <CheckCircle2 size={15} /> },
-    { key: "video", label: "Video", icon: <FileVideo size={15} />, section: "Categories" },
-    { key: "audio", label: "Music & Audio", icon: <FileAudio size={15} /> },
-    { key: "compressed", label: "Compressed", icon: <FileArchive size={15} /> },
-    { key: "programs", label: "Programs", icon: <Cpu size={15} /> },
-    { key: "documents", label: "Documents", icon: <FileText size={15} /> },
-    { key: "images", label: "Images", icon: <ImageIcon size={15} /> },
-  ];
-
-  const selectedGrabCount = grabbedFiles.filter((f) => grabSelected[f.url]).length;
-
   return (
     <div className="app-shell">
-      {/* Top Toolbar */}
-      <header className="toolbar">
-        <div className="toolbar-left">
-          <button className="btn primary" onClick={() => setAddOpen(true)}>
-            <Plus size={15} /> Add URL
-          </button>
-          <button
-            className="btn"
-            disabled={!selectedTask || selectedTask.status === "DOWNLOADING" || selectedTask.status === "COMPLETED"}
-            onClick={() => selectedTask && handleResume(selectedTask.id)}
-          >
-            <Play size={14} /> Resume
-          </button>
-          <button
-            className="btn"
-            disabled={!selectedTask || selectedTask.status !== "DOWNLOADING"}
-            onClick={() => selectedTask && handlePause(selectedTask.id)}
-          >
-            <Pause size={14} /> Stop
-          </button>
-          <button
-            className="btn"
-            disabled={counts.downloading === 0}
-            onClick={handleStopAll}
-            title="Stop All Active Downloads"
-          >
-            <OctagonX size={14} /> Stop All
-          </button>
-          <button
-            className="btn danger icon-only"
-            disabled={!selectedTask}
-            onClick={() => selectedTask && handleRemove(selectedTask.id, false)}
-            title="Delete Selected"
-          >
-            <Trash2 size={14} />
-          </button>
-          <button
-            className="btn"
-            disabled={counts.completed === 0}
-            onClick={handleDeleteCompleted}
-            title="Delete Completed From List"
-          >
-            <CheckCheck size={14} /> Clear Done
-          </button>
-          <span className="v-sep" />
-          <button className="btn" onClick={() => setBatchOpen(true)} title="Batch Wildcard / Multi-URL">
-            <ListPlus size={14} /> Batch
-          </button>
-          <button className="btn" onClick={() => setGrabOpen(true)} title="Site Grabber Spider">
-            <Globe size={14} /> Grabber
-          </button>
-          <button
-            className={`btn ${queueState?.running ? "active-btn" : ""}`}
-            onClick={openQueueModal}
-            title="Scheduler & Queue Settings"
-          >
-            <CalendarClock size={14} /> Scheduler
-            {counts.queued > 0 && <span className="mini-badge">{counts.queued}</span>}
-          </button>
-          <button
-            className="btn icon-only"
-            disabled={!selectedTask || selectedTask.status === "DOWNLOADING" || selectedTask.status === "COMPLETED"}
-            onClick={() => {
-              setRefreshUrlInput("");
-              setRefreshOpen(true);
-            }}
-            title="Refresh Expired Download Link"
-          >
-            <Link2 size={14} />
-          </button>
-          <button
-            className="btn icon-only"
-            disabled={!selectedTask}
-            onClick={() => selectedTask && handleOpenPath(selectedTask.filepath, true)}
-            title="Open containing folder"
-          >
-            <FolderOpen size={14} />
-          </button>
-          <button className="btn icon-only" onClick={refreshList} title="Refresh">
-            <RefreshCw size={14} />
-          </button>
-        </div>
+      <Toolbar
+        selectedTask={selectedTask}
+        downloadingCount={counts.downloading}
+        completedCount={counts.completed}
+        queuedCount={counts.queued}
+        queueRunning={!!queueState?.running}
+        globalLimit={globalLimit}
+        search={search}
+        theme={settings.theme}
+        onGlobalLimitChange={setGlobalLimit}
+        onApplyGlobalLimit={() => applyGlobalLimit(globalLimit)}
+        onSearchChange={setSearch}
+        onToggleTheme={toggleTheme}
+        onOpenAdd={() => setAddOpen(true)}
+        onResumeSelected={() => selectedTask && resumeTask(selectedTask.id)}
+        onPauseSelected={() => selectedTask && pauseTask(selectedTask.id)}
+        onStopAll={stopAllTasks}
+        onRemoveSelected={() => selectedTask && removeTask(selectedTask.id, false)}
+        onClearCompleted={deleteCompletedTasks}
+        onOpenBatch={() => setBatchOpen(true)}
+        onOpenGrab={() => setGrabOpen(true)}
+        onOpenQueue={() => setQueueOpen(true)}
+        onOpenRefreshUrl={() => setRefreshOpen(true)}
+        onOpenFolder={() => selectedTask && openPath(selectedTask.filepath, true)}
+        onRefreshList={refreshList}
+        onOpenSettings={() => setSetupOpen(true)}
+      />
 
-        <div className="toolbar-right">
-          <div className="limiter-box">
-            <Gauge size={14} className="muted-icon" />
-            <input
-              type="number"
-              min={0}
-              value={globalLimit}
-              onChange={(e) => setGlobalLimit(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleApplyGlobalLimit()}
-              placeholder="0"
-              title="Global speed limit in KB/s (0 = unlimited)"
-            />
-            <span className="unit">KB/s</span>
-            <button className="btn small" onClick={handleApplyGlobalLimit}>
-              Set
-            </button>
-          </div>
-
-          <input
-            className="search-input"
-            type="text"
-            placeholder="Filter files..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-
-          <button
-            className="btn icon-only"
-            onClick={toggleTheme}
-            title={settings.theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
-          >
-            {settings.theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-          </button>
-
-          <button className="btn" onClick={() => setSetupOpen(true)} title="Options & Configuration">
-            <Settings size={14} /> Options
-          </button>
-        </div>
-      </header>
-
-      {/* Main Workspace */}
       <div className="workspace">
-        <aside className="sidebar">
-          {navItems.map((item) => (
-            <div key={item.key}>
-              {item.section && <div className="nav-section">{item.section}</div>}
-              <button
-                className={`nav-item ${category === item.key ? "active" : ""}`}
-                onClick={() => setCategory(item.key)}
-              >
-                <span className="nav-left">
-                  {item.icon}
-                  <span>{item.label}</span>
-                </span>
-                <span className="nav-count">{counts[item.key]}</span>
-              </button>
-            </div>
-          ))}
-        </aside>
+        <Sidebar
+          activeCategory={category}
+          counts={counts}
+          onSelectCategory={setCategory}
+        />
 
         <main className="main-pane">
-          <div className="table-wrap">
-            <table className="dl-table">
-              <thead>
-                <tr>
-                  <th style={{ width: "36%" }}>File Name</th>
-                  <th style={{ width: "12%" }}>Size</th>
-                  <th style={{ width: "20%" }}>Progress</th>
-                  <th style={{ width: "11%" }}>Status</th>
-                  <th style={{ width: "11%" }}>Speed</th>
-                  <th style={{ width: "10%" }}>ETA</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleTasks.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="empty-state">
-                      {daemonOnline
-                        ? "No downloads in this category. Use Add URL, Batch, Grabber, or the browser catcher."
-                        : "dm-core daemon is starting up or offline..."}
-                    </td>
-                  </tr>
-                ) : (
-                  visibleTasks.map((t) => {
-                    const live = liveMap[t.id];
-                    const status = live?.status || t.status;
-                    const total = live?.total_size ?? t.total_size;
-                    const done =
-                      status === "COMPLETED" && total ? total : live?.downloaded_bytes ?? t.downloaded_bytes;
-                    const pct =
-                      status === "COMPLETED"
-                        ? 100
-                        : total && total > 0
-                        ? Math.min(100, (done / total) * 100)
-                        : 0;
-                    const name = basename(t.filepath);
-
-                    return (
-                      <tr
-                        key={t.id}
-                        className={selectedId === t.id ? "selected" : ""}
-                        onClick={() => setSelectedId(t.id)}
-                        onDoubleClick={() =>
-                          status === "COMPLETED" && handleOpenPath(t.filepath, false)
-                        }
-                      >
-                        <td className="filename-cell" title={t.filepath}>
-                          <FileIcon filename={name} size={16} />
-                          <span className="task-id">#{t.id}</span>
-                          <span className="fname">{name}</span>
-                        </td>
-                        <td>{formatBytes(total)}</td>
-                        <td>
-                          <div className="prog-cell">
-                            <div className="prog-track">
-                              <div
-                                className={`prog-fill status-${status.toLowerCase()}`}
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                            <span className="prog-pct">{pct.toFixed(1)}%</span>
-                          </div>
-                        </td>
-                        <td>
-                          <span className={`pill pill-${status.toLowerCase()}`}>{status}</span>
-                        </td>
-                        <td className="mono">
-                          {status === "DOWNLOADING" && live
-                            ? `${formatBytes(live.speed_bps)}/s`
-                            : "--"}
-                        </td>
-                        <td className="mono">
-                          {status === "DOWNLOADING" && live ? formatEta(live.eta_secs) : "--"}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+          <DownloadsTable
+            tasks={visibleTasks}
+            liveMap={liveMap}
+            selectedId={selectedId}
+            daemonOnline={daemonOnline}
+            onSelectTask={setSelectedId}
+            onOpenCompletedFile={(filepath) => openPath(filepath, false)}
+          />
 
           {selectedTask && (
-            <section className="inspector">
-              <div className="inspector-head">
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <FileIcon filename={basename(selectedTask.filepath)} size={18} />
-                  <div>
-                    <strong>{basename(selectedTask.filepath)}</strong>
-                    <span className="inspector-sub">{selectedTask.filepath}</span>
-                  </div>
-                </div>
-                <div className="inspector-actions">
-                  {(selectedTask.status === "PAUSED" || selectedTask.status === "FAILED") && (
-                    <button
-                      className="btn small"
-                      onClick={() => {
-                        setRefreshUrlInput("");
-                        setRefreshOpen(true);
-                      }}
-                    >
-                      <Link2 size={12} /> Refresh Address
-                    </button>
-                  )}
-                  {selectedTask.status === "COMPLETED" && (
-                    <button
-                      className="btn small primary"
-                      onClick={() => handleOpenPath(selectedTask.filepath, false)}
-                    >
-                      Open File
-                    </button>
-                  )}
-                  <button
-                    className="btn small danger"
-                    onClick={() => handleRemove(selectedTask.id, true)}
-                  >
-                    Delete File
-                  </button>
-                </div>
-              </div>
-
-              {selectedLive && selectedLive.segments.length > 0 ? (
-                <>
-                  <div className="inspector-stats">
-                    <span>
-                      Streams:{" "}
-                      <b>
-                        {selectedLive.streaming_conns}/{selectedLive.max_conns}
-                      </b>
-                      {selectedLive.connecting_conns > 0 && ` (+${selectedLive.connecting_conns} conn)`}
-                    </span>
-                    <span>
-                      Splits: <b>{selectedLive.segments.length}</b>
-                    </span>
-                    <span>
-                      Downloaded:{" "}
-                      <b>
-                        {formatBytes(selectedLive.downloaded_bytes)} /{" "}
-                        {formatBytes(selectedLive.total_size)}
-                      </b>
-                    </span>
-                    <span>
-                      Speed: <b>{formatBytes(selectedLive.speed_bps)}/s</b>
-                    </span>
-                  </div>
-
-                  {renderSegmentBar(selectedLive)}
-
-                  <div className="seg-chips">
-                    {selectedLive.segments.map((seg, i) => {
-                      const len = Math.max(1, seg.end - seg.start + 1);
-                      const got = Math.min(len, Math.max(0, seg.current - seg.start));
-                      const spct = ((got / len) * 100).toFixed(0);
-                      return (
-                        <div key={seg.id} className={`seg-chip state-${seg.state}`}>
-                          <span>#{i + 1}</span>
-                          <span>{spct}%</span>
-                          <span className="seg-state-lbl">{seg.state}</span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </>
-              ) : (
-                <div className="inspector-empty">
-                  URL: <span className="mono">{selectedTask.url}</span>
-                </div>
-              )}
-            </section>
+            <InspectorPanel
+              task={selectedTask}
+              live={selectedLive}
+              onOpenRefreshUrl={() => setRefreshOpen(true)}
+              onOpenFile={(filepath) => openPath(filepath, false)}
+              onDeleteFile={(id) => removeTask(id, true)}
+            />
           )}
         </main>
       </div>
 
-      {/* Status Bar */}
       <footer className="statusbar">
         <div className="status-left">
           <span className={`daemon-dot ${daemonOnline ? "online" : "offline"}`}>
@@ -999,308 +221,80 @@ export default function App() {
         </div>
       </footer>
 
-      {/* 1. Download File Info Confirm Dialog */}
       {addOpen && (
         <DownloadConfirmModal
           settings={settings}
           onUpdateCategoryPath={handleUpdateCategoryPath}
-          onStartNow={handleConfirmStartNow}
-          onDownloadLater={handleConfirmDownloadLater}
+          onStartNow={startNow}
+          onDownloadLater={downloadLater}
           onClose={() => setAddOpen(false)}
         />
       )}
 
-      {/* 2. Batch Wildcard & Multi-URL Modal */}
       {batchOpen && (
-        <div className="modal-backdrop" onClick={() => setBatchOpen(false)}>
-          <form className="modal modal-wide" onClick={(e) => e.stopPropagation()} onSubmit={handleBatchSubmit}>
-            <div className="modal-head">
-              <h3>Batch Download Generator</h3>
-              <button type="button" className="btn icon-only" onClick={() => setBatchOpen(false)}>
-                <X size={16} />
-              </button>
-            </div>
-            <label>
-              URLs or Wildcard Patterns (one per line)
-              <textarea
-                rows={6}
-                required
-                autoFocus
-                placeholder={"https://example.com/chapter_[001-050].jpg\nhttps://example.com/archive_[a-f].zip"}
-                value={batchText}
-                onChange={(e) => setBatchText(e.target.value)}
-              />
-            </label>
-            <label className="setup-check">
-              <input
-                type="checkbox"
-                checked={batchStartNow}
-                onChange={(e) => setBatchStartNow(e.target.checked)}
-              />
-              <span>Start queue scheduler immediately after adding</span>
-            </label>
-            <div className="modal-actions">
-              <button type="button" className="btn" onClick={() => setBatchOpen(false)}>
-                Cancel
-              </button>
-              <button type="submit" className="btn primary" disabled={submitting}>
-                {submitting ? "Adding..." : "Add to Queue"}
-              </button>
-            </div>
-          </form>
-        </div>
+        <BatchModal
+          onSubmit={async (patternOrUrls, startImmediately) => {
+            try {
+              await addBatch(patternOrUrls, startImmediately);
+            } catch (err) {
+              showToast(String(err), true);
+              throw err;
+            }
+          }}
+          onClose={() => setBatchOpen(false)}
+        />
       )}
 
-      {/* 3. Queue Scheduler & Power Actions Modal */}
       {queueOpen && (
-        <div className="modal-backdrop" onClick={() => setQueueOpen(false)}>
-          <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={handleSaveQueueConfig}>
-            <div className="modal-head">
-              <h3>Queue Scheduler &amp; Power Actions</h3>
-              <button type="button" className="btn icon-only" onClick={() => setQueueOpen(false)}>
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="setup-row">
-              <span>
-                Queue Status ({queueState?.queued_count ?? 0} waiting, {queueState?.active_count ?? 0} active)
-              </span>
-              <button
-                type="button"
-                className={`btn small ${queueState?.running ? "danger" : "primary"}`}
-                onClick={handleToggleQueueRun}
-              >
-                {queueState?.running ? "Stop Queue" : "Start Queue Now"}
-              </button>
-            </div>
-
-            <label>
-              Max Simultaneous Downloads (1-10)
-              <input
-                type="number"
-                min={1}
-                max={10}
-                value={qMaxConc}
-                onChange={(e) => setQMaxConc(parseInt(e.target.value || "2", 10))}
-              />
-            </label>
-
-            <div className="modal-row">
-              <label>
-                Auto-Start Time (24h HH:MM)
-                <input
-                  type="time"
-                  value={qStartTime}
-                  onChange={(e) => setQStartTime(e.target.value)}
-                />
-              </label>
-              <label>
-                Auto-Stop Time (24h HH:MM)
-                <input
-                  type="time"
-                  value={qStopTime}
-                  onChange={(e) => setQStopTime(e.target.value)}
-                />
-              </label>
-            </div>
-
-            <label>
-              When Queue Finishes
-              <select
-                value={qPower}
-                onChange={(e) => setQPower(e.target.value as "none" | "suspend" | "power_off")}
-              >
-                <option value="none">Do Nothing</option>
-                <option value="suspend">Suspend Ubuntu (Sleep)</option>
-                <option value="power_off">Power Off Computer</option>
-              </select>
-            </label>
-
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setQStartTime("");
-                  setQStopTime("");
-                }}
-              >
-                Clear Times
-              </button>
-              <button type="submit" className="btn primary">
-                Save Schedule
-              </button>
-            </div>
-          </form>
-        </div>
+        <QueueModal
+          queueState={queueState}
+          onSaveConfig={saveQueueConfig}
+          onToggleRun={toggleQueueRun}
+          onClose={() => setQueueOpen(false)}
+        />
       )}
 
-      {/* 4. Expired-Link Refresh Modal */}
       {refreshOpen && selectedTask && (
-        <div className="modal-backdrop" onClick={() => setRefreshOpen(false)}>
-          <form className="modal modal-wide" onClick={(e) => e.stopPropagation()} onSubmit={handleRefreshUrlSubmit}>
-            <div className="modal-head">
-              <h3>Refresh Expired Download Link (#{selectedTask.id})</h3>
-              <button type="button" className="btn icon-only" onClick={() => setRefreshOpen(false)}>
-                <X size={16} />
-              </button>
-            </div>
-            <div className="inspector-sub">
-              File: <b>{basename(selectedTask.filepath)}</b> ({formatBytes(selectedTask.downloaded_bytes)} /{" "}
-              {formatBytes(selectedTask.total_size)} saved)
-            </div>
-            {selectedTask.referer && (
-              <div className="setup-row">
-                <span className="truncate-url">Source page: {selectedTask.referer}</span>
-                <button
-                  type="button"
-                  className="btn small"
-                  onClick={() => selectedTask.referer && handleOpenExternalUrl(selectedTask.referer)}
-                >
-                  <ExternalLink size={12} /> Open Page
-                </button>
-              </div>
-            )}
-            <label>
-              Fresh Download URL (size will be verified before resuming)
-              <input
-                type="url"
-                required
-                autoFocus
-                placeholder="Paste the new signed download URL here..."
-                value={refreshUrlInput}
-                onChange={(e) => setRefreshUrlInput(e.target.value)}
-              />
-            </label>
-            <div className="modal-actions">
-              <button type="button" className="btn" onClick={() => setRefreshOpen(false)}>
-                Cancel
-              </button>
-              <button type="submit" className="btn primary" disabled={submitting}>
-                {submitting ? "Verifying..." : "Verify & Resume"}
-              </button>
-            </div>
-          </form>
-        </div>
+        <RefreshUrlModal
+          task={selectedTask}
+          onOpenExternalUrl={openExternalUrl}
+          onSubmit={async (newUrl) => {
+            try {
+              await refreshUrl(selectedTask.id, newUrl, selectedTask.referer);
+            } catch (err) {
+              showToast(String(err), true);
+              throw err;
+            }
+          }}
+          onClose={() => setRefreshOpen(false)}
+        />
       )}
 
-      {/* 5. Site Grabber Modal */}
       {grabOpen && (
-        <div className="modal-backdrop" onClick={() => setGrabOpen(false)}>
-          <div className="modal modal-xl" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <h3>Site Grabber (Website Spider)</h3>
-              <button type="button" className="btn icon-only" onClick={() => setGrabOpen(false)}>
-                <X size={16} />
-              </button>
-            </div>
-
-            <form onSubmit={handleSiteGrabScan} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <label>
-                Start Webpage URL
-                <input
-                  type="url"
-                  required
-                  autoFocus
-                  placeholder="https://example.com/gallery/"
-                  value={grabUrl}
-                  onChange={(e) => setGrabUrl(e.target.value)}
-                />
-              </label>
-
-              <div className="modal-row">
-                <label>
-                  File Extensions (comma-separated)
-                  <input
-                    type="text"
-                    value={grabExts}
-                    onChange={(e) => setGrabExts(e.target.value)}
-                  />
-                </label>
-                <label>
-                  Crawl Depth (1-3)
-                  <input
-                    type="number"
-                    min={1}
-                    max={3}
-                    value={grabDepth}
-                    onChange={(e) => setGrabDepth(parseInt(e.target.value || "2", 10))}
-                  />
-                </label>
-              </div>
-
-              <div className="setup-row">
-                <label className="setup-check">
-                  <input
-                    type="checkbox"
-                    checked={grabSameDomain}
-                    onChange={(e) => setGrabSameDomain(e.target.checked)}
-                  />
-                  <span>Stay on same domain only</span>
-                </label>
-                <button type="submit" className="btn primary small" disabled={grabbing}>
-                  {grabbing ? "Crawling..." : "Scan Site"}
-                </button>
-              </div>
-            </form>
-
-            {grabbedFiles.length > 0 && (
-              <>
-                <div className="setup-row">
-                  <span>
-                    Found <b>{grabbedFiles.length}</b> files across {grabPagesScanned} pages ({selectedGrabCount}{" "}
-                    selected)
-                  </span>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => {
-                        const next: Record<string, boolean> = {};
-                        const selectAll = selectedGrabCount < grabbedFiles.length;
-                        for (const f of grabbedFiles) next[f.url] = selectAll;
-                        setGrabSelected(next);
-                      }}
-                    >
-                      {selectedGrabCount < grabbedFiles.length ? "Select All" : "Unselect All"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn small primary"
-                      disabled={selectedGrabCount === 0}
-                      onClick={handleQueueGrabbedFiles}
-                    >
-                      Queue Selected ({selectedGrabCount})
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grab-list">
-                  {grabbedFiles.map((f) => (
-                    <label key={f.url} className="grab-row">
-                      <input
-                        type="checkbox"
-                        checked={!!grabSelected[f.url]}
-                        onChange={(e) =>
-                          setGrabSelected((prev) => ({ ...prev, [f.url]: e.target.checked }))
-                        }
-                      />
-                      <FileIcon filename={f.filename} size={15} />
-                      <span className="pill pill-queued">{f.ext.toUpperCase()}</span>
-                      <span className="fname" title={f.url}>
-                        {f.filename}
-                      </span>
-                    </label>
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
-        </div>
+        <SiteGrabModal
+          onScan={async (params) => {
+            try {
+              return await scanSite(params);
+            } catch (err) {
+              showToast(String(err), true);
+              throw err;
+            }
+          }}
+          onQueueUrls={async (urls) => {
+            try {
+              await queueGrabbedUrls(urls);
+            } catch (err) {
+              showToast(String(err), true);
+              throw err;
+            }
+          }}
+          onEmptyScan={(pagesScanned) =>
+            showToast(`Scanned ${pagesScanned} pages — no matching files found`)
+          }
+          onClose={() => setGrabOpen(false)}
+        />
       )}
 
-      {/* 6. Multi-Tab IDM Configuration Modal */}
       {setupOpen && (
         <SettingsModal
           settings={settings}
@@ -1311,8 +305,8 @@ export default function App() {
             setSettings(next);
             showToast("Configuration saved");
           }}
-          onToggleAutostart={handleToggleAutostart}
-          onLinkBrowser={handleLinkBrowser}
+          onToggleAutostart={toggleAutostart}
+          onLinkBrowser={linkBrowser}
           onClose={() => setSetupOpen(false)}
         />
       )}
