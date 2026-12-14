@@ -68,7 +68,7 @@ export function UpdateBanner({ owner, repo }: UpdateBannerProps) {
           title={error ? `Update check failed: ${error}` : "Check GitHub for updates"}
           className="px-2.5 py-1 rounded border text-xs opacity-85 hover:opacity-100 disabled:opacity-50"
         >
-          {checking ? "Checking..." : `v${info?.current_version ?? "0.0.4"}`}
+          {checking ? "Checking..." : `v${info?.current_version ?? "3.0.0"}`}
         </button>
       )}
     </div>

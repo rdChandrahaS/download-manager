@@ -1,12 +1,20 @@
 use crate::models::{GrabbedFile, QueueConfig, QueueState, TaskProgress, TaskSummary};
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+#[cfg(unix)]
+use anyhow::Result;
+#[cfg(unix)]
 use std::path::PathBuf;
 
 #[cfg(unix)]
 pub fn default_socket_path() -> Result<PathBuf> {
     Ok(crate::os::data_dir()?.join("daemon.sock"))
+}
+
+#[cfg(windows)]
+pub fn default_pipe_name() -> &'static str {
+    crate::os::WINDOWS_PIPE_NAME
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

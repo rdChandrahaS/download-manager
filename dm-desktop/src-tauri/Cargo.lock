@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "dm-desktop"
-version = "0.0.4"
+version = "3.0.0"
 dependencies = [
  "libc",
  "reqwest 0.12.28",

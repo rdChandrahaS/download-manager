@@ -17,10 +17,12 @@ jobs:
           - os: ubuntu-latest
             platform: linux-x86_64
             ext: ""
-            bundle_glob: "dm-desktop/src-tauri/target/release/bundle/appimage/*.AppImage"
+            bundle_arg: "--bundles deb"
+            bundle_glob: "dm-desktop/src-tauri/target/release/bundle/deb/*.deb"
           - os: windows-latest
             platform: windows-x86_64
             ext: ".exe"
+            bundle_arg: "--bundles msi"
             bundle_glob: "dm-desktop/src-tauri/target/release/bundle/msi/*.msi"
 
     runs-on: ${{ matrix.os }}
@@ -52,18 +54,23 @@ jobs:
             dm-core
             dm-desktop/src-tauri
 
-      - name: Build dm-core release binary
+      - name: Build dm-core and stage Tauri sidecar
         shell: bash
         run: |
           cd dm-core
           cargo build --release
+          cd ..
+          TARGET_TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p dm-desktop/src-tauri/binaries
+          cp "dm-core/target/release/dm-core${{ matrix.ext }}" \
+             "dm-desktop/src-tauri/binaries/dm-core-${TARGET_TRIPLE}${{ matrix.ext }}"
 
       - name: Install frontend dependencies and build dm-desktop
         shell: bash
         run: |
           cd dm-desktop
           npm ci
-          npm run tauri build
+          npm run tauri build -- ${{ matrix.bundle_arg }}
 
       - name: Stage release assets
         shell: bash

@@ -1,28 +1,37 @@
-mod os;
 mod daemon;
 mod db;
 mod engine;
-mod tools;
+mod http_client;
 mod ipc;
 mod limiter;
 mod manager;
 mod models;
 mod muxer;
+mod os;
 mod storage;
-mod http_client;
+mod tools;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use engine::format_bytes;
-use ipc::{default_socket_path, RpcRequest, RpcResponse};
+use ipc::{RpcRequest, RpcResponse};
 use models::{DownloadStatus, SegmentState, TaskProgress};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+#[cfg(unix)]
+use ipc::default_socket_path;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
+#[cfg(windows)]
+use ipc::default_pipe_name;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ClientOptions;
+
 #[derive(Parser)]
-#[command(name = "dm-core", about = "IDM-Class Linux Download Manager Daemon & CLI")]
+#[command(name = "dm-core", about = "IDM-Class Download Manager Daemon & CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -56,7 +65,9 @@ enum Commands {
         #[arg(long)]
         start: bool,
     },
-    Pause { id: i64 },
+    Pause {
+        id: i64,
+    },
     Resume {
         id: i64,
         #[arg(short = 'c', long, default_value_t = 8)]
@@ -187,15 +198,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn send_rpc(req: &RpcRequest) -> Result<RpcResponse> {
-    let sock_path = default_socket_path()?;
-    let mut stream = UnixStream::connect(&sock_path).await.with_context(|| {
-        format!(
-            "Cannot connect to dm-core daemon at {}. Start it with: dm-core daemon -4",
-            sock_path.display()
-        )
-    })?;
-
+async fn send_rpc_over_stream<IO>(mut stream: IO, req: &RpcRequest) -> Result<RpcResponse>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
     let mut payload = serde_json::to_string(req)?;
     payload.push('\n');
     stream.write_all(payload.as_bytes()).await?;
@@ -207,15 +213,36 @@ async fn send_rpc(req: &RpcRequest) -> Result<RpcResponse> {
     Ok(serde_json::from_str(&line)?)
 }
 
-async fn watch_stream() -> Result<()> {
-    let sock_path = default_socket_path()?;
-    let mut stream = UnixStream::connect(&sock_path).await.with_context(|| {
-        format!(
-            "Cannot connect to dm-core daemon at {}. Start it with: dm-core daemon -4",
-            sock_path.display()
-        )
-    })?;
+async fn send_rpc(req: &RpcRequest) -> Result<RpcResponse> {
+    #[cfg(unix)]
+    {
+        let sock_path = default_socket_path()?;
+        let stream = UnixStream::connect(&sock_path).await.with_context(|| {
+            format!(
+                "Cannot connect to dm-core daemon at {}. Start it with: dm-core daemon -4",
+                sock_path.display()
+            )
+        })?;
+        send_rpc_over_stream(stream, req).await
+    }
 
+    #[cfg(windows)]
+    {
+        let pipe = default_pipe_name();
+        let client = ClientOptions::new().open(pipe).with_context(|| {
+            format!(
+                "Cannot connect to dm-core daemon at {}. Start it with: dm-core daemon -4",
+                pipe
+            )
+        })?;
+        send_rpc_over_stream(client, req).await
+    }
+}
+
+async fn watch_over_stream<IO>(mut stream: IO) -> Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
     let mut payload = serde_json::to_string(&RpcRequest::Subscribe)?;
     payload.push('\n');
     stream.write_all(payload.as_bytes()).await?;
@@ -244,6 +271,32 @@ async fn watch_stream() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn watch_stream() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let sock_path = default_socket_path()?;
+        let stream = UnixStream::connect(&sock_path).await.with_context(|| {
+            format!(
+                "Cannot connect to dm-core daemon at {}. Start it with: dm-core daemon -4",
+                sock_path.display()
+            )
+        })?;
+        watch_over_stream(stream).await
+    }
+
+    #[cfg(windows)]
+    {
+        let pipe = default_pipe_name();
+        let client = ClientOptions::new().open(pipe).with_context(|| {
+            format!(
+                "Cannot connect to dm-core daemon at {}. Start it with: dm-core daemon -4",
+                pipe
+            )
+        })?;
+        watch_over_stream(client).await
+    }
 }
 
 fn render_dashboard(tasks: &BTreeMap<i64, TaskProgress>) {
@@ -384,14 +437,20 @@ fn print_response(resp: RpcResponse) -> Result<()> {
 
 fn install_native_host(extension_id: &str) -> Result<()> {
     let exe = std::env::current_exe()?;
+    let bridge_name = if cfg!(windows) {
+        "dm-bridge.exe"
+    } else {
+        "dm-bridge"
+    };
     let bridge_path = exe
         .parent()
         .ok_or_else(|| anyhow!("Cannot resolve binary directory"))?
-        .join("dm-bridge");
+        .join(bridge_name);
 
     if !bridge_path.exists() {
         return Err(anyhow!(
-            "dm-bridge binary not found at {}. Run `cargo build --release` first.",
+            "{} binary not found at {}. Run `cargo build --release` first.",
+            bridge_name,
             bridge_path.display()
         ));
     }
@@ -405,20 +464,50 @@ fn install_native_host(extension_id: &str) -> Result<()> {
     });
     let json_bytes = serde_json::to_string_pretty(&manifest)?;
 
-    let home = std::env::var("HOME")?;
-    let targets = [
-        ".config/google-chrome/NativeMessagingHosts",
-        ".config/chromium/NativeMessagingHosts",
-        ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-        ".config/microsoft-edge/NativeMessagingHosts",
-    ];
+    #[cfg(unix)]
+    {
+        let home = std::env::var("HOME")?;
+        let targets = [
+            ".config/google-chrome/NativeMessagingHosts",
+            ".config/chromium/NativeMessagingHosts",
+            ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+            ".config/microsoft-edge/NativeMessagingHosts",
+            ".config/vivaldi/NativeMessagingHosts",
+        ];
 
-    for rel in targets {
-        let dir = PathBuf::from(&home).join(rel);
+        for rel in targets {
+            let dir = PathBuf::from(&home).join(rel);
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join("com.dmcore.bridge.json");
+            std::fs::write(&file, &json_bytes)?;
+            println!("Installed manifest -> {}", file.display());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let local_app_data = std::env::var("LOCALAPPDATA")
+            .context("LOCALAPPDATA environment variable not set")?;
+        let dir = PathBuf::from(local_app_data).join("dm-core");
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("com.dmcore.bridge.json");
         std::fs::write(&file, &json_bytes)?;
+
+        let reg_keys = [
+            r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.dmcore.bridge",
+            r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.dmcore.bridge",
+            r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.dmcore.bridge",
+            r"HKCU\Software\Vivaldi\NativeMessagingHosts\com.dmcore.bridge",
+        ];
+
+        let manifest_path = file.to_string_lossy().to_string();
+        for key in reg_keys {
+            let _ = std::process::Command::new("reg")
+                .args(["add", key, "/ve", "/t", "REG_SZ", "/d", &manifest_path, "/f"])
+                .status();
+        }
         println!("Installed manifest -> {}", file.display());
     }
+
     Ok(())
 }

@@ -1,6 +1,12 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
+
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::path::PathBuf;
+
+#[cfg(windows)]
+use std::fs::OpenOptions;
 
 fn main() {
     if let Err(e) = run() {
@@ -10,6 +16,22 @@ fn main() {
         );
         let _ = write_native_msg(err_json.as_bytes());
     }
+}
+
+fn exchange_with_daemon<IO: Read + Write>(mut stream: IO, payload: &[u8]) -> Result<String, String> {
+    stream
+        .write_all(payload)
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("daemon write failed: {}", e))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut response = String::new();
+    reader
+        .read_line(&mut response)
+        .map_err(|e| format!("daemon read failed: {}", e))?;
+
+    Ok(response)
 }
 
 fn run() -> Result<(), String> {
@@ -24,23 +46,25 @@ fn run() -> Result<(), String> {
         .read_exact(&mut payload)
         .map_err(|e| format!("stdin body read failed: {}", e))?;
 
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    let sock = PathBuf::from(home).join(".local/share/idm-core/daemon.sock");
+    #[cfg(unix)]
+    let response = {
+        let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+        let sock = PathBuf::from(home).join(".local/share/idm-core/daemon.sock");
+        let stream = UnixStream::connect(&sock)
+            .map_err(|e| format!("dm-core daemon not running ({}): {}", sock.display(), e))?;
+        exchange_with_daemon(stream, &payload)?
+    };
 
-    let mut stream = UnixStream::connect(&sock)
-        .map_err(|e| format!("dm-core daemon not running ({}): {}", sock.display(), e))?;
-
-    stream
-        .write_all(&payload)
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("daemon write failed: {}", e))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader
-        .read_line(&mut response)
-        .map_err(|e| format!("daemon read failed: {}", e))?;
+    #[cfg(windows)]
+    let response = {
+        let pipe_name = r"\\.\pipe\dm-core-daemon";
+        let stream = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_name)
+            .map_err(|e| format!("dm-core daemon not running ({}): {}", pipe_name, e))?;
+        exchange_with_daemon(stream, &payload)?
+    };
 
     write_native_msg(response.trim().as_bytes())
 }
