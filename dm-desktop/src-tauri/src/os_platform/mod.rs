@@ -34,7 +34,12 @@ pub fn resolve_sidecar(base_name: &str) -> Result<PathBuf, String> {
         let prefix = format!("{}-", base_name);
         for entry in entries.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.starts_with(&prefix) {
+            let matches_os = if cfg!(windows) {
+                fname.ends_with(".exe")
+            } else {
+                !fname.ends_with(".exe")
+            };
+            if fname.starts_with(&prefix) && matches_os {
                 return Ok(entry.path());
             }
         }
@@ -102,7 +107,7 @@ pub fn open_url(url: &str) -> Result<(), String> {
 pub fn install_bridge(extension_id: &str) -> Result<String, String> {
     let ext_id = extension_id.trim();
     if ext_id.len() < 16 {
-        return Err("Enter a valid 32-character Chrome/Brave/Edge Extension ID.".into());
+        return Err("Enter a valid 32-character Chromium/Vivaldi Extension ID.".into());
     }
     let bridge_bin = resolve_sidecar("dm-bridge")?;
     let body = build_bridge_manifest(ext_id, &bridge_bin)?;
@@ -122,5 +127,11 @@ pub fn is_daemon_reachable() -> bool {
 }
 
 pub fn spawn_command(cmd: &mut Command) -> std::io::Result<Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.spawn()
 }

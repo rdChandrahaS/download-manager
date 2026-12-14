@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
@@ -27,7 +27,7 @@ fn app_local_dir() -> Result<PathBuf, String> {
 fn set_hkcu_string(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
     let subkey_w = to_wide(subkey);
     let name_w = value_name.map(to_wide);
-    let mut data_w = to_wide(data);
+    let data_w = to_wide(data);
     let data_bytes = (data_w.len() * std::mem::size_of::<u16>()) as u32;
 
     unsafe {
@@ -36,10 +36,10 @@ fn set_hkcu_string(subkey: &str, value_name: Option<&str>, data: &str) -> Result
             HKEY_CURRENT_USER,
             subkey_w.as_ptr(),
             0,
-            null_mut(),
+            null(),
             REG_OPTION_NON_VOLATILE,
             KEY_WRITE,
-            null_mut(),
+            null(),
             &mut hkey,
             null_mut(),
         );
@@ -49,10 +49,10 @@ fn set_hkcu_string(subkey: &str, value_name: Option<&str>, data: &str) -> Result
 
         let set_status = RegSetValueExW(
             hkey,
-            name_w.as_ref().map(|v| v.as_ptr()).unwrap_or(null_mut()),
+            name_w.as_ref().map(|v| v.as_ptr()).unwrap_or(null()),
             0,
             REG_SZ,
-            data_w.as_mut_ptr() as *const u8,
+            data_w.as_ptr() as *const u8,
             data_bytes,
         );
         RegCloseKey(hkey);
@@ -108,7 +108,7 @@ fn query_hkcu_value_exists(subkey: &str, value_name: &str) -> bool {
         let exists = RegQueryValueExW(
             hkey,
             name_w.as_ptr(),
-            null_mut(),
+            null(),
             &mut typ,
             null_mut(),
             &mut len,
@@ -126,7 +126,12 @@ pub fn platform_is_daemon_reachable() -> bool {
         .is_ok()
 }
 
-pub fn platform_graceful_stop(_children: &mut [Child]) {}
+pub fn platform_graceful_stop(children: &mut [Child]) {
+    for child in children.iter_mut() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
 
 pub fn platform_install_bridge(
     _ext_id: &str,
@@ -143,6 +148,7 @@ pub fn platform_install_bridge(
         r"Software\Google\Chrome\NativeMessagingHosts\com.dmcore.bridge",
         r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.dmcore.bridge",
         r"Software\Microsoft\Edge\NativeMessagingHosts\com.dmcore.bridge",
+        r"Software\Vivaldi\NativeMessagingHosts\com.dmcore.bridge",
     ];
     for key in reg_keys {
         set_hkcu_string(key, None, &manifest_str)?;
