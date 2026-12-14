@@ -44,6 +44,11 @@ jobs:
           cache: npm
           cache-dependency-path: dm-desktop/package-lock.json
 
+      - name: Setup uv (Python toolchain for dm-extractor)
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -54,16 +59,45 @@ jobs:
             dm-core
             dm-desktop/src-tauri
 
-      - name: Build dm-core and stage Tauri sidecar
+      - name: Build dm-core and dm-bridge sidecars
         shell: bash
         run: |
+          set -euo pipefail
           cd dm-core
           cargo build --release
           cd ..
-          TARGET_TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
+
+          TARGET_TRIPLE=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
           mkdir -p dm-desktop/src-tauri/binaries
+
           cp "dm-core/target/release/dm-core${{ matrix.ext }}" \
              "dm-desktop/src-tauri/binaries/dm-core-${TARGET_TRIPLE}${{ matrix.ext }}"
+          cp "dm-core/target/release/dm-bridge${{ matrix.ext }}" \
+             "dm-desktop/src-tauri/binaries/dm-bridge-${TARGET_TRIPLE}${{ matrix.ext }}"
+
+      - name: Build and stage dm-extractor sidecar with uv
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET_TRIPLE=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          OUT_BIN="dm-desktop/src-tauri/binaries/dm-extractor-${TARGET_TRIPLE}${{ matrix.ext }}"
+
+          cd dm-extractor
+          uv sync --frozen
+          if [ -f "dm-extractor.spec" ]; then
+            uv run --with pyinstaller pyinstaller --noconfirm --clean dm-extractor.spec
+          else
+            SEP=":"
+            if [ "${{ runner.os }}" = "Windows" ]; then SEP=";"; fi
+            uv run --with pyinstaller pyinstaller --onefile --noconfirm --clean \
+              --name dm-extractor \
+              --add-data "plugins${SEP}plugins" \
+              server.py
+          fi
+          cd ..
+
+          cp "dm-extractor/dist/dm-extractor${{ matrix.ext }}" "$OUT_BIN"
+          ls -lh dm-desktop/src-tauri/binaries
 
       - name: Install frontend dependencies and build dm-desktop
         shell: bash
@@ -85,7 +119,7 @@ jobs:
               cp "$f" "release-assets/"
             fi
           done
-          ls -la release-assets
+          ls -lh release-assets
 
       - name: Upload release assets to GitHub Release
         uses: softprops/action-gh-release@v3
