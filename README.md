@@ -50,6 +50,13 @@ Ready-to-run installers and standalone binaries (with SHA-256 checksums) are pub
 4. Copy the generated 32-character Extension ID.
 5. Open **Download Manager → Options → General**, paste the Extension ID, select your browser(s), and click **Link Bridge**.
 
+## Screenshots
+
+| Main Dashboard | Extension popup |
+| :---: | :---: |
+| [docs/images/app-main.png] | [docs/images/extension-popup.png] |
+
+
 ## Project Architecture
 
 ```text
