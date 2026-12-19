@@ -96,6 +96,34 @@ function addSniffedAudio(tabId, audioTrack) {
 // Pluggable MediaResolver interface implementations (tried in priority order)
 const MEDIA_RESOLVERS = [
   {
+    name: "http-extractor-clean",
+    async resolve(pageUrl, _headers, proxy) {
+      // Match desktop app's clean yt-dlp call first (avoids YouTube raw Cookie header rejection)
+      const r = await fetch("http://127.0.0.1:17890/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: pageUrl, proxy }),
+      });
+      if (!r.ok) return null;
+      const data = await r.json();
+      return Array.isArray(data?.items) && data.items.length > 0 ? data.items : null;
+    },
+  },
+  {
+    name: "http-extractor-auth",
+    async resolve(pageUrl, headers, proxy) {
+      if (!headers || !headers["Cookie"]) return null;
+      const r = await fetch("http://127.0.0.1:17890/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: pageUrl, proxy, headers }),
+      });
+      if (!r.ok) return null;
+      const data = await r.json();
+      return Array.isArray(data?.items) && data.items.length > 0 ? data.items : null;
+    },
+  },
+  {
     name: "native-daemon",
     async resolve(pageUrl, headers, proxy) {
       const resp = await sendToDaemon({
@@ -107,19 +135,6 @@ const MEDIA_RESOLVERS = [
       return resp?.type === "resolved_media" && Array.isArray(resp.items) && resp.items.length > 0
         ? resp.items
         : null;
-    },
-  },
-  {
-    name: "http-extractor",
-    async resolve(pageUrl, headers, proxy) {
-      const r = await fetch("http://127.0.0.1:17890/resolve", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: pageUrl, proxy, headers }),
-      });
-      if (!r.ok) return null;
-      const data = await r.json();
-      return Array.isArray(data?.items) && data.items.length > 0 ? data.items : null;
     },
   },
 ];
@@ -744,7 +759,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       const resp = await sendToDaemon(rpc);
       sendResponse({ ok: resp?.type !== "error", resp });
-    })().catch((err) => sendResponse({ ok: false, error: err.message }));
+    })().catch((err) => {
+      const msgText = String(err?.message || err || "Daemon offline");
+      const friendly = msgText.includes("native messaging host")
+        ? "Extension not linked — open Download Manager → Options → Link Bridge"
+        : msgText;
+      sendResponse({ ok: false, error: friendly });
+    });
     return true;
   }
 });

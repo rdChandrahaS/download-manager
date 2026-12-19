@@ -127,9 +127,10 @@
         }
         .more-btn:hover { text-decoration: underline; }
         .toast {
-          display: none; margin-top: 6px; background: #0f172a; color: #4ade80;
+          display: none; position: absolute; right: 0; bottom: 38px; z-index: 20;
+          background: #0f172a; color: #4ade80;
           border: 1px solid #22c55e; border-radius: 6px; padding: 6px 10px; font-size: 11px;
-          max-width: 300px; box-shadow: 0 4px 12px rgba(0,0,0,0.45);
+          min-width: 220px; max-width: 320px; box-shadow: 0 4px 12px rgba(0,0,0,0.55);
         }
       </style>
       <div class="wrap">
@@ -200,10 +201,19 @@
       `;
       resolveRow.addEventListener("click", (e) => {
         e.stopPropagation();
+        const tag = resolveRow.querySelector(".size-tag");
+        const sub = resolveRow.querySelector(".sub-lbl");
+        if (tag) tag.textContent = "...";
+        if (sub) sub.textContent = "Contacting Media Extractor (127.0.0.1:17890)...";
         showToast("Detecting video qualities...");
         chrome.runtime.sendMessage({ type: "DM_FORCE_RESOLVE", url: location.href }, (res) => {
-          if (res?.ok && res.count > 0) showToast(`Found ${res.count} quality option(s)!`);
-          else showToast("No formats returned — open Download Manager app", true);
+          if (res?.ok && res.count > 0) {
+            showToast(`Found ${res.count} quality option(s)!`);
+          } else {
+            if (tag) tag.textContent = "RETRY";
+            if (sub) sub.textContent = "Extractor unreachable — make sure Download Manager is open";
+            showToast(res?.error || "No formats returned — open Download Manager app", true);
+          }
         });
       });
       menuEl.appendChild(resolveRow);
