@@ -175,7 +175,6 @@ export function loadSettings(): AppSettings {
       updateRepo: DEFAULT_SETTINGS.updateRepo,
       coffeeUrl: DEFAULT_SETTINGS.coffeeUrl,
     };
-    
 
     const computed = computeProxyFromFields(merged);
     merged.proxyUrl = computed || String(parsed.proxyUrl ?? "");

@@ -121,3 +121,15 @@ You can also **drag and drop** any URL directly onto the Download Manager window
 ## License
 
 This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
+
+## Utility & Release Scripts
+
+| Script | Platform | Purpose |
+| :--- | :--- | :--- |
+| `install-linux.sh` | Linux / macOS | Check deps (`--check`), build bundles + `SHA256SUMS.txt` (`--build-only`), and install (`--skip-build` supported) |
+| `uninstall-linux.sh` | Linux / macOS | Remove app, autostart, and browser bridge configs (`--check` dry-run; preserves downloads & history) |
+| `install-windows.bat` / `build-windows.bat` | Windows | Check prerequisites, build sidecars + MSI/NSIS installers, and generate `SHA256SUMS.txt` |
+| `uninstall-windows.bat` | Windows | Clean up autostart & browser bridge registry keys and launch Windows Apps & Features (preserves downloads & history) |
+| `run-dev.sh` / `run-dev-windows.bat` | All | Run Download Manager in development mode without installing |
+| `release.sh` / `release.bat` | All | Bump all version files across the repo, commit, tag (`vX.Y.Z`), and push to GitHub |
+| `scripts/verify.sh` | Linux / macOS | Run local smoke tests (shell syntax, JSON manifests, Python syntax, TypeScript, Rust `cargo check`) |

@@ -114,6 +114,11 @@ if errorlevel 1 (popd & exit /b 1)
 popd
 
 echo.
+powershell -NoProfile -Command ^
+    "$b = Join-Path $env:ROOT_DIR 'dm-desktop\src-tauri\target\release\bundle'; " ^
+    "$files = Get-ChildItem -Path $b -Recurse -Include *.msi,*.exe -File -ErrorAction SilentlyContinue; " ^
+    "if ($files) { $files | ForEach-Object { $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(); "$h  $($_.Name)" } | Set-Content (Join-Path $b 'SHA256SUMS.txt') }"
+
 echo ========================================================
 echo   Build Complete!
 echo ========================================================

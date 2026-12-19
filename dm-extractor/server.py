@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import yt_dlp
 
-app = FastAPI(title="Download Manager Extractor", version="3.1.0")
+app = FastAPI(title="Download Manager Extractor", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
