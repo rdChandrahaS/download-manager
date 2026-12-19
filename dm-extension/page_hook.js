@@ -258,32 +258,58 @@
     }
   }
 
+  const igMediaCache = new Map();
+
+  function cacheIgItems(code, items) {
+    if (!code || !items || !items.length) return;
+    if (igMediaCache.size > 200) {
+      const firstKey = igMediaCache.keys().next().value;
+      if (firstKey) igMediaCache.delete(firstKey);
+    }
+    const prev = igMediaCache.get(code) || [];
+    const byId = new Map(prev.map((it) => [it.id, it]));
+    for (const it of items) byId.set(it.id, it);
+    igMediaCache.set(code, Array.from(byId.values()));
+  }
+
   function getActiveInstagramShortcode() {
     const m = location.pathname.match(/^\/(?:reel|reels|p|tv)\/([a-zA-Z0-9_-]+)/);
     return m ? m[1] : null;
   }
 
-  function scanInstagramJson(node, found = [], depth = 0, activeCode = getActiveInstagramShortcode()) {
+  function emitCachedInstagramMedia() {
+    if (!location.hostname.includes("instagram.com")) return false;
+    const code = getActiveInstagramShortcode();
+    if (!code) return false;
+    const cached = igMediaCache.get(code);
+    if (cached && cached.length) {
+      emit("MEDIA", cached);
+      return true;
+    }
+    return false;
+  }
+
+  function scanInstagramJson(node, found = [], depth = 0, activeCode = getActiveInstagramShortcode(), inheritedCode = null) {
     if (!node || typeof node !== "object" || depth > 16) return found;
     if (Array.isArray(node)) {
-      for (const el of node) scanInstagramJson(el, found, depth + 1, activeCode);
+      for (const el of node) scanInstagramJson(el, found, depth + 1, activeCode, inheritedCode);
       return found;
     }
 
-    const nodeCode = node.code || node.shortcode || null;
-    const matchesActive = !activeCode || !nodeCode || nodeCode === activeCode;
+    const nodeCode = node.code || node.shortcode || inheritedCode || null;
+    const nodeItems = [];
 
-    if (matchesActive && typeof node.video_dash_manifest === "string" && node.video_dash_manifest.includes("<MPD")) {
+    if (typeof node.video_dash_manifest === "string" && node.video_dash_manifest.includes("<MPD")) {
       const caption = node.caption?.text?.slice(0, 60) || "instagram_reel";
-      found.push(...parseDashXml(node.video_dash_manifest, caption));
+      nodeItems.push(...parseDashXml(node.video_dash_manifest, caption));
     }
 
-    if (matchesActive && Array.isArray(node.video_versions)) {
+    if (Array.isArray(node.video_versions)) {
       const caption = node.caption?.text?.slice(0, 60) || "instagram_video";
       for (const vv of node.video_versions) {
         if (vv?.url) {
           const h = vv.height || 0;
-          found.push({
+          nodeItems.push({
             id: `ig-prog-${h}-${vv.width || 0}`,
             kind: "direct",
             resolution: h ? `${h}p` : "Original",
@@ -299,9 +325,15 @@
       }
     }
 
+    if (nodeItems.length) {
+      if (nodeCode) cacheIgItems(nodeCode, nodeItems);
+      const matchesActive = !activeCode || !nodeCode || nodeCode === activeCode;
+      if (matchesActive) found.push(...nodeItems);
+    }
+
     for (const key of Object.keys(node)) {
       if (key === "video_dash_manifest" || key === "video_versions") continue;
-      scanInstagramJson(node[key], found, depth + 1, activeCode);
+      scanInstagramJson(node[key], found, depth + 1, activeCode, nodeCode);
     }
     return found;
   }
@@ -323,39 +355,75 @@
     }
   }
 
+  // =========================================================
+  // PLUGGABLE PAGE EXTRACTOR REGISTRY (Interface / DI pattern)
+  // Each extractor implements:
+  //   { name, matchesPage(), matchesPayload(url, text),
+  //     extractPayload(url, text), extractGlobals(), onRouteChange() }
+  // Adding or changing a site's extractor never affects other websites.
+  // =========================================================
+  const PAGE_EXTRACTORS = [
+    {
+      name: "youtube",
+      matchesPage: () => location.hostname.includes("youtube.com"),
+      matchesPayload: (url) => url.includes("/youtubei/v1/player"),
+      extractPayload: (_url, text) => parseYouTubePlayer(JSON.parse(text)),
+      extractGlobals: () => (window.ytInitialPlayerResponse ? parseYouTubePlayer(window.ytInitialPlayerResponse) : []),
+      onRouteChange: () => [],
+    },
+    {
+      name: "bilibili",
+      matchesPage: () => location.hostname.includes("bilibili.com"),
+      matchesPayload: (url, text) => url.includes("playurl") || text.includes('"dash":{'),
+      extractPayload: (_url, text) => parseBilibiliPlayinfo(JSON.parse(text)),
+      extractGlobals: () => (window.__playinfo__ ? parseBilibiliPlayinfo(window.__playinfo__) : []),
+      onRouteChange: () => [],
+    },
+    {
+      name: "instagram",
+      matchesPage: () => location.hostname.includes("instagram.com"),
+      matchesPayload: (_url, text) => text.includes("video_dash_manifest") || text.includes("video_versions"),
+      extractPayload: (_url, text) => scanInstagramJson(JSON.parse(text)),
+      extractGlobals: () => {
+        scanInstagramSsrScripts();
+        return [];
+      },
+      onRouteChange: () => {
+        emitCachedInstagramMedia();
+        return [];
+      },
+    },
+    {
+      name: "generic-dash-mpd",
+      matchesPage: () => true,
+      matchesPayload: (_url, text) => text.trimStart().startsWith("<?xml") && text.includes("<MPD"),
+      extractPayload: (url, text) => parseDashXml(text, document.title, url),
+      extractGlobals: () => [],
+      onRouteChange: () => [],
+    },
+  ];
+
+  function getActiveExtractors() {
+    return PAGE_EXTRACTORS.filter((ex) => {
+      try {
+        return ex.matchesPage();
+      } catch {
+        return false;
+      }
+    });
+  }
+
   function inspectPayload(url, text) {
     if (!text || text.length < 30) return;
-
-    if (url.includes("/youtubei/v1/player")) {
+    for (const ex of getActiveExtractors()) {
       try {
-        const items = parseYouTubePlayer(JSON.parse(text));
-        if (items.length) emit("MEDIA", items);
+        if (!ex.matchesPayload(url, text)) continue;
+        const items = ex.extractPayload(url, text);
+        if (items && items.length) {
+          emit("MEDIA", items);
+          return;
+        }
       } catch {}
-      return;
-    }
-
-    if (url.includes("playurl") || text.includes('"dash":{')) {
-      try {
-        const items = parseBilibiliPlayinfo(JSON.parse(text));
-        if (items.length) emit("MEDIA", items);
-      } catch {}
-      return;
-    }
-
-    if (
-      location.hostname.includes("instagram.com") &&
-      (text.includes("video_dash_manifest") || text.includes("video_versions"))
-    ) {
-      try {
-        const items = scanInstagramJson(JSON.parse(text));
-        if (items.length) emit("MEDIA", items);
-      } catch {}
-      return;
-    }
-
-    if (text.trimStart().startsWith("<?xml") && text.includes("<MPD")) {
-      const items = parseDashXml(text, document.title, url);
-      if (items.length) emit("MEDIA", items);
     }
   }
 
@@ -366,10 +434,7 @@
     try {
       const reqUrl = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
       const ct = resp.headers.get("content-type") || "";
-      if (
-        ct.includes("json") || ct.includes("xml") || ct.includes("dash") ||
-        reqUrl.includes("playurl") || reqUrl.includes("/youtubei/v1/player")
-      ) {
+      if (ct.includes("json") || ct.includes("xml") || ct.includes("dash") || reqUrl.includes("playurl") || reqUrl.includes("/player")) {
         resp.clone().text().then((txt) => inspectPayload(reqUrl, txt)).catch(() => {});
       }
     } catch {}
@@ -394,24 +459,53 @@
     return origSend.apply(this, args);
   };
 
-  // Initial & SPA navigation checks (YouTube / Instagram / Bilibili)
-  function checkGlobals() {
-    if (window.ytInitialPlayerResponse) {
-      const items = parseYouTubePlayer(window.ytInitialPlayerResponse);
-      if (items.length) emit("MEDIA", items);
+  function runExtractors(hookName) {
+    for (const ex of getActiveExtractors()) {
+      try {
+        const items = ex[hookName]?.();
+        if (items && items.length) emit("MEDIA", items);
+      } catch {}
     }
-    if (window.__playinfo__) {
-      const items = parseBilibiliPlayinfo(window.__playinfo__);
-      if (items.length) emit("MEDIA", items);
-    }
-    scanInstagramSsrScripts();
   }
 
-  window.addEventListener("DOMContentLoaded", checkGlobals);
-  window.addEventListener("yt-navigate-finish", () => {
+  let lastHookUrl = location.href;
+  function onSpaUrlChange() {
+    if (location.href === lastHookUrl) return;
+    lastHookUrl = location.href;
     emit("RESET", {});
-    setTimeout(checkGlobals, 500);
+    setTimeout(() => {
+      runExtractors("extractGlobals");
+      runExtractors("onRouteChange");
+    }, 250);
+  }
+
+  for (const fnName of ["pushState", "replaceState"]) {
+    const orig = history[fnName];
+    if (typeof orig === "function") {
+      history[fnName] = function (...args) {
+        const res = orig.apply(this, args);
+        onSpaUrlChange();
+        return res;
+      };
+    }
+  }
+  window.addEventListener("popstate", onSpaUrlChange);
+
+  window.addEventListener("DOMContentLoaded", () => {
+    runExtractors("extractGlobals");
+    runExtractors("onRouteChange");
   });
-  setTimeout(checkGlobals, 1200);
-  setInterval(scanInstagramSsrScripts, 2500);
+  window.addEventListener("yt-navigate-finish", () => {
+    lastHookUrl = location.href;
+    emit("RESET", {});
+    setTimeout(() => runExtractors("extractGlobals"), 500);
+  });
+  setTimeout(() => {
+    runExtractors("extractGlobals");
+    runExtractors("onRouteChange");
+  }, 1200);
+  setInterval(() => {
+    onSpaUrlChange();
+    runExtractors("extractGlobals");
+  }, 1500);
 })();

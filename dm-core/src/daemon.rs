@@ -191,13 +191,14 @@ where
         RpcRequest::AddMuxed {
             video_url,
             audio_url,
+            output,
             filename,
             connections,
             headers,
             referer,
             proxy_url,
         } => match manager
-            .add_muxed(video_url, audio_url, filename, connections, headers, referer, proxy_url)
+            .add_muxed(video_url, audio_url, output, filename, connections, headers, referer, proxy_url)
             .await
         {
             Ok(resp) => resp,
@@ -207,12 +208,13 @@ where
         },
         RpcRequest::AddHls {
             url,
+            output,
             filename,
             headers,
             referer,
             proxy_url,
         } => match manager
-            .add_hls(url, filename, headers, referer, proxy_url)
+            .add_hls(url, output, filename, headers, referer, proxy_url)
             .await
         {
             Ok(r) => r,

@@ -221,14 +221,31 @@ export function SettingsModal({
           {tab === "save_to" && (
             <>
               <label>
-                Default Download Directory (leave blank for OS Downloads folder)
-                <input
-                  type="text"
-                  placeholder="e.g. C:\Users\You\Downloads or ~/Downloads"
-                  value={draft.defaultDownloadDir}
-                  onChange={(e) => setDraft({ ...draft, defaultDownloadDir: e.target.value })}
-                />
+                Default Download Directory (paste path or Browse — auto-sorts into /downloads/&lt;type&gt;/)
+                <div className="url-input-row">
+                  <input
+                    type="text"
+                    placeholder="e.g. /home/you/Media or D:\Media"
+                    value={draft.defaultDownloadDir}
+                    onChange={(e) => setDraft({ ...draft, defaultDownloadDir: e.target.value })}
+                  />
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={async () => {
+                      try {
+                        const picked = await defaultMediaService.pickFolder();
+                        if (picked) setDraft({ ...draft, defaultDownloadDir: picked });
+                      } catch {}
+                    }}
+                  >
+                    Browse...
+                  </button>
+                </div>
               </label>
+              <div className="inspector-sub" style={{ whiteSpace: "normal", overflow: "visible" }}>
+                Downloads automatically organize into <code>&lt;directory&gt;/downloads/videos</code>, <code>audio</code>, <code>compressed</code>, <code>documents</code>, <code>programs</code>, <code>images</code>, or <code>files</code> (created automatically).
+              </div>
 
               <div className="settings-group-title" style={{ marginTop: 4 }}>
                 Per-category download folders:

@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 import shutil
 from pydantic import BaseModel
 import yt_dlp
@@ -168,14 +168,16 @@ class YtDlpExtractor(MediaExtractor):
     def resolve_media(self, req: ResolveRequest) -> ResolveResponse:
         ydl_opts = self._base_ydl_opts(proxy=req.proxy, headers=req.headers, noplaylist=True)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(req.url, download=False)
-            if not info:
+        with yt_dlp.YoutubeDL(cast(Any, ydl_opts)) as ydl:
+            raw_info = ydl.extract_info(req.url, download=False)
+            if not raw_info:
                 raise ValueError("Could not extract media metadata")
+            info: Dict[str, Any] = cast(Dict[str, Any], raw_info)
 
-            if info.get("_type") == "playlist" and info.get("entries"):
-                first = next((e for e in info["entries"] if e), None)
-                if first:
+            raw_entries = info.get("entries")
+            if info.get("_type") == "playlist" and raw_entries:
+                first = next((e for e in raw_entries if e), None)
+                if isinstance(first, dict):
                     info = first
 
             title = str(info.get("title") or "video")
@@ -399,10 +401,11 @@ class YtDlpExtractor(MediaExtractor):
         ydl_opts = self._base_ydl_opts(proxy=req.proxy, headers=req.headers, noplaylist=False)
         ydl_opts["extract_flat"] = "in_playlist"
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(req.url, download=False)
-            if not info:
+        with yt_dlp.YoutubeDL(cast(Any, ydl_opts)) as ydl:
+            raw_info = ydl.extract_info(req.url, download=False)
+            if not raw_info:
                 raise ValueError("Could not extract playlist metadata")
+            info: Dict[str, Any] = cast(Dict[str, Any], raw_info)
 
             title = str(info.get("title") or "Playlist")
             raw_entries = info.get("entries") or []

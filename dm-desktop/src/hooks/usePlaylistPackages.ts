@@ -4,6 +4,7 @@ import {
   type IMediaService,
   type PlaylistEntry,
 } from "../services/mediaService";
+import { buildPlaylistOutputDir } from "../components/settingsStore";
 
 export interface PlaylistPackage {
   id: string;
@@ -140,11 +141,13 @@ export function usePlaylistPackages(
               fmt.resolution,
               fmt.ext
             );
+            const targetFolder =
+              job.folder?.trim() || buildPlaylistOutputDir("", initialPkg.title);
             const taskId = await mediaService.enqueueResolvedFormat({
               format: fmt,
               refererUrl: entry.url,
               filename: outName,
-              folder: job.folder,
+              folder: targetFolder,
               connections: job.connections,
               limitKbps: job.limitKbps,
               proxyUrl: job.proxyUrl,

@@ -132,6 +132,53 @@ export function normalizeProxyUrl(
   return null;
 }
 
+export const CATEGORY_SUBFOLDERS: Record<string, string> = {
+  video: "videos",
+  audio: "audio",
+  compressed: "compressed",
+  programs: "programs",
+  documents: "documents",
+  images: "images",
+  general: "files",
+};
+
+export function sanitizeFolderName(name: string): string {
+  return (
+    (name || "Playlist")
+      .replace(/[\\/:*?"<>|]/g, "_")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^[. ]+|[. ]+$/g, "")
+      .slice(0, 80) || "Playlist"
+  );
+}
+
+export function buildCategorizedOutputDir(baseDir: string, category: string): string {
+  const trimmed = baseDir.trim().replace(/[\\/]+$/, "");
+  const sub = CATEGORY_SUBFOLDERS[category] || "files";
+  if (!trimmed) {
+    return `~/Downloads/${sub}`;
+  }
+  const sep = trimmed.includes("\\") ? "\\" : "/";
+  const endsWithDownloads = /[\\/]downloads$/i.test(trimmed) || trimmed.toLowerCase() === "downloads";
+  return endsWithDownloads
+    ? `${trimmed}${sep}${sub}`
+    : `${trimmed}${sep}downloads${sep}${sub}`;
+}
+
+export function buildPlaylistOutputDir(baseDir: string, playlistTitle: string): string {
+  const safeTitle = sanitizeFolderName(playlistTitle);
+  const trimmed = baseDir.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) {
+    return `~/Downloads/playlist/${safeTitle}`;
+  }
+  const sep = trimmed.includes("\\") ? "\\" : "/";
+  const endsWithDownloads = /[\\/]downloads$/i.test(trimmed) || trimmed.toLowerCase() === "downloads";
+  return endsWithDownloads
+    ? `${trimmed}${sep}playlist${sep}${safeTitle}`
+    : `${trimmed}${sep}downloads${sep}playlist${sep}${safeTitle}`;
+}
+
 export function resolveCategoryOutputDir(
   targetName: string,
   settings: AppSettings,
@@ -141,11 +188,12 @@ export function resolveCategoryOutputDir(
   if (explicit) return explicit;
 
   const catKey = getFileCategory(targetName);
-  const catPath = catKey && catKey !== "all" ? (settings.categoryPaths?.[catKey] ?? "").trim() : "";
+  const normalizedCat = catKey && catKey !== "all" ? catKey : "general";
+  const catPath = (settings.categoryPaths?.[normalizedCat] ?? "").trim();
   if (catPath) return catPath;
 
   const defDir = (settings.defaultDownloadDir ?? "").trim();
-  return defDir || undefined;
+  return buildCategorizedOutputDir(defDir, normalizedCat);
 }
 
 export function loadSettings(): AppSettings {

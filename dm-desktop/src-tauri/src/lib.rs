@@ -439,9 +439,67 @@ async fn select_media_format(
 }
 
 #[tauri::command]
+async fn pick_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = tokio::process::Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=Choose Download Directory"])
+            .output()
+            .await
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if p.is_empty() { None } else { Some(p) });
+            }
+            return Ok(None);
+        }
+        if let Ok(out) = tokio::process::Command::new("kdialog")
+            .args(["--getexistingdirectory", ".", "--title", "Choose Download Directory"])
+            .output()
+            .await
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if p.is_empty() { None } else { Some(p) });
+            }
+            return Ok(None);
+        }
+        return Err("No native folder picker (zenity/kdialog) found. Paste a folder path instead.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Choose Download Directory'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
+        let out = tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(if p.is_empty() { None } else { Some(p) });
+        }
+        return Ok(None);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = tokio::process::Command::new("osascript")
+            .args(["-e", "POSIX path of (choose folder with prompt \"Choose Download Directory\")"])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(if p.is_empty() { None } else { Some(p) });
+        }
+        return Ok(None);
+    }
+}
+
+#[tauri::command]
 async fn add_muxed_download(
     video_url: String,
     audio_url: String,
+    output: Option<String>,
     filename: String,
     connections: usize,
     headers: Option<HashMap<String, String>>,
@@ -452,6 +510,7 @@ async fn add_muxed_download(
         "method": "add_muxed",
         "video_url": video_url,
         "audio_url": audio_url,
+        "output": output,
         "filename": filename,
         "connections": connections,
         "headers": headers.unwrap_or_default(),
@@ -464,6 +523,7 @@ async fn add_muxed_download(
 #[tauri::command]
 async fn add_hls_download(
     url: String,
+    output: Option<String>,
     filename: String,
     headers: Option<HashMap<String, String>>,
     referer: Option<String>,
@@ -472,6 +532,7 @@ async fn add_hls_download(
     rpc_call(json!({
         "method": "add_hls",
         "url": url,
+        "output": output,
         "filename": filename,
         "headers": headers.unwrap_or_default(),
         "referer": referer,
@@ -570,6 +631,7 @@ pub fn run() {
             resolve_media,
             resolve_playlist,
             select_media_format,
+            pick_folder,
             add_muxed_download,
             add_hls_download,
             updater::check_for_update

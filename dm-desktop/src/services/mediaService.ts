@@ -63,6 +63,7 @@ export interface IMediaService {
   resolvePlaylist(url: string, proxyUrl: string | null): Promise<PlaylistResponse>;
   selectFormat(options: SelectFormatOptions): Promise<ResolvedFormatItem>;
   enqueueResolvedFormat(options: EnqueueOptions): Promise<number | null>;
+  pickFolder(): Promise<string | null>;
 }
 
 /**
@@ -135,6 +136,7 @@ export class TauriMediaService implements IMediaService {
       const res = await invoke<{ id?: number }>("add_muxed_download", {
         videoUrl: format.videoUrl,
         audioUrl: format.audioUrl,
+        output: folder,
         filename,
         connections,
         headers: format.headers || {},
@@ -145,6 +147,7 @@ export class TauriMediaService implements IMediaService {
     } else if (format.kind === "hls") {
       const res = await invoke<{ id?: number }>("add_hls_download", {
         url: format.videoUrl,
+        output: folder,
         filename,
         headers: format.headers || {},
         referer: refererUrl,
@@ -161,6 +164,10 @@ export class TauriMediaService implements IMediaService {
       });
       return null;
     }
+  }
+
+  async pickFolder(): Promise<string | null> {
+    return invoke<string | null>("pick_folder");
   }
 }
 

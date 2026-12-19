@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, CheckCircle2, DownloadCloud, Wifi, WifiOff } from "lucide-react";
+import { AlertCircle, CheckCircle2, DownloadCloud, FolderOpen, Wifi, WifiOff, X } from "lucide-react";
 import { DownloadConfirmModal } from "./components/DownloadConfirmModal";
 import { DownloadsTable } from "./components/DownloadsTable";
 import { InspectorPanel } from "./components/InspectorPanel";
@@ -10,6 +10,7 @@ import { SiteGrabModal } from "./components/modals/SiteGrabModal";
 import { SupportModal } from "./components/modals/SupportModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { loadSettings, saveSettings, type AppSettings } from "./components/settingsStore";
+import { defaultMediaService } from "./services/mediaService";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
 import { useDownloadEngine } from "./hooks/useDownloadEngine";
@@ -36,6 +37,11 @@ export default function App() {
   const [grabOpen, setGrabOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
   const [supportOpen, setSupportOpen] = useState(false);
+  const [dirPromptOpen, setDirPromptOpen] = useState(() => {
+    const initial = loadSettings();
+    return !initial.defaultDownloadDir.trim() && localStorage.getItem("dm_dir_prompt_done") !== "1";
+  });
+  const [dirDraft, setDirDraft] = useState("");
   const [globalLimit, setGlobalLimit] = useState("0");
 
   const showToast = useCallback((text: string, isError = false) => {
@@ -204,7 +210,14 @@ export default function App() {
   }, [liveMap]);
 
   const anyModalOpen =
-    addOpen || batchOpen || queueOpen || refreshOpen || grabOpen || setupOpen || supportOpen;
+    addOpen ||
+    batchOpen ||
+    queueOpen ||
+    refreshOpen ||
+    grabOpen ||
+    setupOpen ||
+    supportOpen ||
+    dirPromptOpen;
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -225,6 +238,10 @@ export default function App() {
         setGrabOpen(false);
         setSetupOpen(false);
         setSupportOpen(false);
+        if (dirPromptOpen) {
+          localStorage.setItem("dm_dir_prompt_done", "1");
+          setDirPromptOpen(false);
+        }
         return;
       }
 
@@ -571,6 +588,100 @@ export default function App() {
           onOpenExternalUrl={openExternalUrl}
           onClose={() => setSupportOpen(false)}
         />
+      )}
+
+      {dirPromptOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            localStorage.setItem("dm_dir_prompt_done", "1");
+            setDirPromptOpen(false);
+          }}
+        >
+          <form
+            className="modal"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const chosen = dirDraft.trim();
+              localStorage.setItem("dm_dir_prompt_done", "1");
+              if (chosen) {
+                setSettings((prev) => ({ ...prev, defaultDownloadDir: chosen }));
+                showToast(`Default download folder set to ${chosen}`);
+              }
+              setDirPromptOpen(false);
+            }}
+          >
+            <div className="modal-head">
+              <div className="modal-title-group">
+                <FolderOpen size={17} className="accent-icon" />
+                <h3>Choose Default Download Directory</h3>
+              </div>
+              <button
+                type="button"
+                className="btn icon-only"
+                onClick={() => {
+                  localStorage.setItem("dm_dir_prompt_done", "1");
+                  setDirPromptOpen(false);
+                }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <p style={{ margin: "0 0 12px", fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>
+              Paste a folder path or click <strong>Browse...</strong> to pick your base download directory.
+              Downloads will be organized automatically into subfolders under{" "}
+              <code>&lt;folder&gt;/downloads/</code> (<code>videos</code>, <code>audio</code>,{" "}
+              <code>compressed</code>, <code>documents</code>, <code>programs</code>,{" "}
+              <code>images</code>, <code>files</code>).
+            </p>
+
+            <label>
+              Default Download Directory
+              <div className="url-input-row">
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="e.g. /home/user/Media or D:\Media"
+                  value={dirDraft}
+                  onChange={(e) => setDirDraft(e.target.value)}
+                  style={{ flex: 1 }}
+                />
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={async () => {
+                    try {
+                      const picked = await defaultMediaService.pickFolder();
+                      if (picked) setDirDraft(picked);
+                    } catch {
+                      showToast("Could not open folder picker — paste a path manually", true);
+                    }
+                  }}
+                >
+                  <FolderOpen size={13} /> Browse...
+                </button>
+              </div>
+            </label>
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  localStorage.setItem("dm_dir_prompt_done", "1");
+                  setDirPromptOpen(false);
+                }}
+              >
+                Use System Downloads
+              </button>
+              <button type="submit" className="btn primary" disabled={!dirDraft.trim()}>
+                Save Directory
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {toast && (

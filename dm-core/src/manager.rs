@@ -242,8 +242,8 @@ impl DownloadManager {
                 .probe(&task.url, &headers, task.referer.as_deref(), self.proxy_url.as_deref()).await
             {
                 Ok(info) => {
-                    let dl_dir = crate::os::downloads_dir();
                     let safe = muxer::sanitize_keep_ext(&info.filename);
+                    let dl_dir = Self::resolve_target_dir(None, &safe);
                     let final_path = Self::unique_filepath(&dl_dir, &safe);
                     let final_str = final_path.to_string_lossy().to_string();
 
@@ -483,17 +483,20 @@ impl DownloadManager {
                     || expanded.is_dir()
                     || expanded.extension().is_none();
                 if is_dir_hint {
-                    let _ = std::fs::create_dir_all(&expanded);
-                    Self::unique_filepath(&expanded, &chosen_name)
+                    let target_dir = Self::resolve_target_dir(Some(raw_path), &chosen_name);
+                    Self::unique_filepath(&target_dir, &chosen_name)
                         .to_string_lossy()
                         .to_string()
                 } else {
+                    if let Some(parent) = expanded.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
                     expanded.to_string_lossy().to_string()
                 }
             }
             None => {
-                let dl_dir = crate::os::downloads_dir();
-                Self::unique_filepath(&dl_dir, &chosen_name)
+                let target_dir = Self::resolve_target_dir(None, &chosen_name);
+                Self::unique_filepath(&target_dir, &chosen_name)
                     .to_string_lossy()
                     .to_string()
             }
@@ -544,11 +547,81 @@ impl DownloadManager {
         })
     }
 
+    fn categorize_subfolder(filename: &str) -> &'static str {
+        let ext = Path::new(filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "ts" | "3gp" | "ogv" => "videos",
+            "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a" | "opus" | "wma" => "audio",
+            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz" | "tbz2" => "compressed",
+            "exe" | "msi" | "dmg" | "deb" | "rpm" | "appimage" | "apk" | "iso" | "bin" | "sh" | "pkg" | "run" => "programs",
+            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "epub" | "odt" | "rtf" => "documents",
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tiff" | "heic" | "avif" => "images",
+            _ => "files",
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
+    fn resolve_target_dir(output: Option<String>, filename: &str) -> PathBuf {
+        let category = Self::categorize_subfolder(filename);
+        let resolved = if let Some(raw) = output.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            let expanded = Self::expand_user_path(&raw);
+            let is_playlist_dir = expanded.components().any(|c| {
+                let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+                s == "playlist" || s == "playlists"
+            });
+
+            if is_playlist_dir {
+                expanded
+            } else {
+                let last_comp = expanded
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let known_cats = [
+                    "videos",
+                    "audio",
+                    "compressed",
+                    "programs",
+                    "documents",
+                    "images",
+                    "files",
+                ];
+
+                if known_cats.contains(&last_comp.as_str()) {
+                    // If frontend guessed generic "files" before probing, upgrade to real detected type
+                    if last_comp == "files" && category != "files" {
+                        if let Some(parent) = expanded.parent() {
+                            parent.join(category)
+                        } else {
+                            expanded
+                        }
+                    } else {
+                        expanded
+                    }
+                } else if last_comp == "downloads" {
+                    expanded.join(category)
+                } else {
+                    expanded.join("downloads").join(category)
+                }
+            }
+        } else {
+            crate::os::downloads_dir().join(category)
+        };
+
+        let _ = std::fs::create_dir_all(&resolved);
+        resolved
+    }
+
     pub async fn add_muxed(
         &self,
         video_url: String,
         audio_url: String,
+        output: Option<String>,
         filename: String,
         connections: usize,
         headers: HashMap<String, String>,
@@ -556,7 +629,6 @@ impl DownloadManager {
         proxy_url: Option<String>,
     ) -> Result<RpcResponse> {
         let _active_proxy = self.effective_proxy(proxy_url.as_deref());
-        let dl_dir = crate::os::downloads_dir();
         let tmp_dir = Self::temp_dir()?;
 
         let safe_base = muxer::sanitize_keep_ext(&filename);
@@ -565,6 +637,7 @@ impl DownloadManager {
         } else {
             format!("{}.mp4", safe_base)
         };
+        let dl_dir = Self::resolve_target_dir(output, &safe_name);
         let final_path = Self::unique_filepath(&dl_dir, &safe_name);
 
         let (v_info, a_info) = tokio::try_join!(
@@ -943,14 +1016,15 @@ impl DownloadManager {
     pub async fn add_hls(
         &self,
         url: String,
+        output: Option<String>,
         filename: String,
         headers: HashMap<String, String>,
         referer: Option<String>,
         proxy_url: Option<String>,
     ) -> Result<RpcResponse> {
         let _active_proxy = self.effective_proxy(proxy_url.as_deref());
-        let dl_dir = crate::os::downloads_dir();
         let safe_name = muxer::sanitize_filename(&filename, "mp4");
+        let dl_dir = Self::resolve_target_dir(output, &safe_name);
         let final_path = Self::unique_filepath(&dl_dir, &safe_name);
         let task_id = self.db.create_download(
             &url,

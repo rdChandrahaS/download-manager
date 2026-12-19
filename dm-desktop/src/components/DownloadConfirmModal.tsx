@@ -14,6 +14,7 @@ import {
   Download,
   Film,
   Folder,
+  FolderOpen,
   Link,
   ListVideo,
   Loader2,
@@ -21,7 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { FileIcon, getExtension } from "./FileIcon";
-import { normalizeProxyUrl, type AppSettings } from "./settingsStore";
+import { buildCategorizedOutputDir, buildPlaylistOutputDir, normalizeProxyUrl, type AppSettings } from "./settingsStore";
 import { formatBytes } from "../utils/format";
 
 interface DownloadConfirmModalProps {
@@ -97,7 +98,7 @@ function resolveFolderForCategory(catKey: string, settings: AppSettings): string
   if (catKey !== "general" && settings.categoryPaths[catKey]?.trim()) {
     return settings.categoryPaths[catKey].trim();
   }
-  return settings.defaultDownloadDir.trim() || "";
+  return buildCategorizedOutputDir(settings.defaultDownloadDir, catKey);
 }
 
 export function DownloadConfirmModal({
@@ -170,6 +171,9 @@ export function DownloadConfirmModal({
           if (cancelled) return;
           setPlaylist(res);
           setSelectedIds(new Set(res.entries.map((e) => e.id)));
+          const plCat = maxHeight === -1 ? "audio" : "video";
+          setCategory(plCat);
+          setFolder(buildPlaylistOutputDir(settings.defaultDownloadDir, res.title));
         })
         .catch((err) => {
           if (cancelled) return;
@@ -201,6 +205,9 @@ export function DownloadConfirmModal({
       if (items.length > 0) {
         setSelectedFormatId(items[0].id);
         setFilename(sanitizeFilename(res.title || items[0].title, items[0].resolution, items[0].ext));
+        const mediaCat = items[0].height === 0 && items[0].kind === "audio" ? "audio" : "video";
+        setCategory(mediaCat);
+        setFolder(resolveFolderForCategory(mediaCat, settings));
       } else {
         setMediaError("No video formats returned for this link.");
       }
@@ -253,13 +260,15 @@ export function DownloadConfirmModal({
     setSubmitting(true);
     try {
       const trimmedFolder = folder.trim();
-      if (rememberPath && trimmedFolder && category !== "general") {
+      if (rememberPath && trimmedFolder && category !== "general" && !playlist) {
         onUpdateCategoryPath(category, trimmedFolder);
       }
 
       // 1. Hand off playlist download to non-blocking background package queue & close modal immediately
       if (playlist && selectedIds.size > 0) {
         const chosen = playlist.entries.filter((entry) => selectedIds.has(entry.id));
+        const playlistFolder =
+          trimmedFolder || buildPlaylistOutputDir(settings.defaultDownloadDir, playlist.title);
         if (onStartPlaylist) {
           onStartPlaylist({
             title: playlist.title,
@@ -267,7 +276,7 @@ export function DownloadConfirmModal({
             maxHeight,
             preferredCodec,
             audioPref,
-            folder: trimmedFolder || null,
+            folder: playlistFolder,
             connections,
             limitKbps: settings.defaultSpeedLimit,
             proxyUrl,
@@ -366,6 +375,9 @@ export function DownloadConfirmModal({
                         .then((res) => {
                           setPlaylist(res);
                           setSelectedIds(new Set(res.entries.map((e) => e.id)));
+                          const plCat = maxHeight === -1 ? "audio" : "video";
+                          setCategory(plCat);
+                          setFolder(buildPlaylistOutputDir(settings.defaultDownloadDir, res.title));
                         })
                         .catch((err) => setPlaylistError(String(err)))
                         .finally(() => setPlaylistLoading(false));
@@ -434,7 +446,17 @@ export function DownloadConfirmModal({
                 Max Resolution Cap
                 <select
                   value={maxHeight}
-                  onChange={(e) => setMaxHeight(parseInt(e.target.value, 10))}
+                  onChange={(e) => {
+                    const nextH = parseInt(e.target.value, 10);
+                    setMaxHeight(nextH);
+                    const nextCat = nextH === -1 ? "audio" : "video";
+                    setCategory(nextCat);
+                    if (playlist) {
+                      setFolder(buildPlaylistOutputDir(settings.defaultDownloadDir, playlist.title));
+                    } else {
+                      setFolder(resolveFolderForCategory(nextCat, settings));
+                    }
+                  }}
                 >
                   {RESOLUTION_CAPS.map((r) => (
                     <option key={r.value} value={r.value}>
@@ -542,7 +564,15 @@ export function DownloadConfirmModal({
                 type="text"
                 placeholder="Auto-detect from server"
                 value={filename}
-                onChange={(e) => setFilename(e.target.value)}
+                onChange={(e) => {
+                  const nextName = e.target.value;
+                  setFilename(nextName);
+                  const guessed = guessCategoryFromUrl(nextName);
+                  if (guessed !== "general" && guessed !== category) {
+                    setCategory(guessed);
+                    setFolder(resolveFolderForCategory(guessed, settings));
+                  }
+                }}
               />
             </label>
           )}
@@ -567,12 +597,29 @@ export function DownloadConfirmModal({
           <span className="label-inline">
             <Folder size={12} /> Save As Folder
           </span>
-          <input
-            type="text"
-            placeholder="Default system Downloads folder (e.g. ~/Downloads)"
-            value={folder}
-            onChange={(e) => setFolder(e.target.value)}
-          />
+          <div className="url-input-row">
+            <input
+              type="text"
+              placeholder="Default system Downloads folder (e.g. ~/Downloads)"
+              value={folder}
+              onChange={(e) => setFolder(e.target.value)}
+              style={{ flex: 1 }}
+            />
+            <button
+              type="button"
+              className="btn small"
+              onClick={async () => {
+                try {
+                  const picked = await mediaService.pickFolder();
+                  if (picked) setFolder(picked);
+                } catch {
+                  // Ignore dialog cancel
+                }
+              }}
+            >
+              <FolderOpen size={13} /> Browse...
+            </button>
+          </div>
         </label>
 
         {category !== "general" && (

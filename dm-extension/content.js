@@ -150,6 +150,9 @@
       e.stopPropagation();
       menuOpen = !menuOpen;
       menuEl.classList.toggle("open", menuOpen);
+      if (menuOpen && detectedItems.length === 0) {
+        chrome.runtime.sendMessage({ type: "DM_FORCE_RESOLVE", url: location.href }).catch(() => {});
+      }
     });
     document.addEventListener("click", () => {
       if (menuOpen) {
@@ -170,16 +173,75 @@
   }
 
   function refreshVideoUI() {
-    if (!settings.showOverlays || !detectedItems.length) {
+    if (!settings.showOverlays) {
+      if (hostEl) hostEl.style.display = "none";
+      return;
+    }
+    activeVideo = findPrimaryVideo();
+    if (!detectedItems.length && !activeVideo) {
       if (hostEl) hostEl.style.display = "none";
       return;
     }
     ensureVideoOverlay();
-    shadow.getElementById("dm-count").textContent = String(detectedItems.length);
+    shadow.getElementById("dm-count").textContent = detectedItems.length ? String(detectedItems.length) : "⚡";
     const domHeight = activeVideo?.videoHeight || 0;
 
-    const visible = showAllVariants ? detectedItems : detectedItems.slice(0, 10);
     menuEl.innerHTML = "";
+
+    if (!detectedItems.length) {
+      const resolveRow = document.createElement("div");
+      resolveRow.className = "item";
+      resolveRow.innerHTML = `
+        <div class="meta">
+          <div class="main-lbl">Detect All Qualities</div>
+          <div class="sub-lbl">Fetch 1080p / 4K / Audio via Media Extractor</div>
+        </div>
+        <div class="size-tag">SCAN</div>
+      `;
+      resolveRow.addEventListener("click", (e) => {
+        e.stopPropagation();
+        showToast("Detecting video qualities...");
+        chrome.runtime.sendMessage({ type: "DM_FORCE_RESOLVE", url: location.href }, (res) => {
+          if (res?.ok && res.count > 0) showToast(`Found ${res.count} quality option(s)!`);
+          else showToast("No formats returned — open Download Manager app", true);
+        });
+      });
+      menuEl.appendChild(resolveRow);
+
+      const directRow = document.createElement("div");
+      directRow.className = "item";
+      directRow.innerHTML = `
+        <div class="meta">
+          <div class="main-lbl">Download Best Quality Now</div>
+          <div class="sub-lbl">Resolve &amp; send highest quality to Download Manager</div>
+        </div>
+        <div class="size-tag">BEST</div>
+      `;
+      directRow.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuOpen = false;
+        menuEl.classList.remove("open");
+        showToast("Resolving & sending best quality...");
+        chrome.runtime.sendMessage(
+          {
+            type: "DM_START_DOWNLOAD",
+            item: { kind: "page_resolve", resolution: "Best" },
+            pageUrl: location.href,
+            pageTitle: document.title,
+          },
+          (res) => {
+            if (res?.ok) showToast(res.resp?.message || "Queued in Download Manager!");
+            else showToast(`Error: ${res?.error || res?.resp?.message || "Daemon offline"}`, true);
+          }
+        );
+      });
+      menuEl.appendChild(directRow);
+
+      positionVideoOverlay();
+      return;
+    }
+
+    const visible = showAllVariants ? detectedItems : detectedItems.slice(0, 10);
 
     for (const item of visible) {
       const resText = item.resolution || (domHeight > 0 ? `${domHeight}p` : "Video");
@@ -233,14 +295,22 @@
     positionVideoOverlay();
   }
 
+  function isLikelyBackgroundLoop(v) {
+    // Skip silent decorative background banner loops when no streams were sniffed
+    const isMutedAutoLoop = v.muted && v.loop && !v.controls;
+    const isShort = Number.isFinite(v.duration) && v.duration > 0 && v.duration < 8;
+    return isMutedAutoLoop && isShort;
+  }
+
   function findPrimaryVideo() {
     const videos = Array.from(document.querySelectorAll("video"));
     let best = null;
     let bestScore = 0;
     for (const v of videos) {
       const r = v.getBoundingClientRect();
-      if (r.width < 150 || r.height < 100) continue;
+      if (r.width < 180 || r.height < 120) continue;
       if (r.bottom < 0 || r.top > window.innerHeight) continue;
+      if (!detectedItems.length && isLikelyBackgroundLoop(v)) continue;
       const score = r.width * r.height * (v.paused ? 1 : 4);
       if (score > bestScore) {
         bestScore = score;
@@ -258,10 +328,17 @@
       return;
     }
 
-    if (!hostEl || !settings.showOverlays || !detectedItems.length) return;
+    if (!settings.showOverlays) {
+      if (hostEl) hostEl.style.display = "none";
+      return;
+    }
     activeVideo = findPrimaryVideo();
     if (!activeVideo) {
-      hostEl.style.display = "none";
+      if (hostEl) hostEl.style.display = "none";
+      return;
+    }
+    if (!hostEl) {
+      refreshVideoUI();
       return;
     }
     const r = activeVideo.getBoundingClientRect();

@@ -653,10 +653,42 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
+  if (msg.type === "DM_FORCE_RESOLVE" && tabId >= 0) {
+    (async () => {
+      const url = msg.url || sender.tab?.url;
+      if (!url || !url.startsWith("http")) {
+        sendResponse({ ok: false, count: 0 });
+        return;
+      }
+      const st = getTab(tabId);
+      st.resolvedKey = null;
+      st.genericTried = false;
+      const spaKey = matchSpaMediaKey(url);
+      await resolveTabMedia(tabId, url, spaKey);
+      const count = getTab(tabId).items.size;
+      sendResponse({ ok: count > 0, count });
+    })().catch((err) => sendResponse({ ok: false, error: err.message, count: 0 }));
+    return true;
+  }
+
   if (msg.type === "DM_START_DOWNLOAD") {
     (async () => {
-      const item = msg.item;
+      let item = msg.item;
       const pageUrl = sender.tab?.url || msg.pageUrl;
+      if (item?.kind === "page_resolve" && pageUrl) {
+        const resHeaders = { "User-Agent": navigator.userAgent, Referer: pageUrl };
+        const resCookie = await buildCookieHeader(pageUrl);
+        if (resCookie) resHeaders["Cookie"] = resCookie;
+        const resolved = await resolveWithProviders(pageUrl, resHeaders);
+        if (!resolved || resolved.length === 0) {
+          sendResponse({ ok: false, error: "Could not resolve video qualities — ensure Download Manager is running" });
+          return;
+        }
+        if (tabId >= 0) {
+          for (const it of resolved) addMedia(tabId, it);
+        }
+        item = resolved[0];
+      }
       const headers = { ...(item.headers || {}) };
       if (!headers["Cookie"]) {
         const cookie = (await buildCookieHeader(item.videoUrl)) || (await buildCookieHeader(pageUrl));

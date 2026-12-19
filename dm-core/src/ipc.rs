@@ -57,6 +57,8 @@ pub enum RpcRequest {
     AddMuxed {
         video_url: String,
         audio_url: String,
+        #[serde(default)]
+        output: Option<String>,
         filename: String,
         connections: usize,
         #[serde(default)]
@@ -67,6 +69,8 @@ pub enum RpcRequest {
     },
     AddHls {
         url: String,
+        #[serde(default)]
+        output: Option<String>,
         filename: String,
         #[serde(default)]
         headers: HashMap<String, String>,
