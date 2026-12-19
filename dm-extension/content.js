@@ -197,7 +197,7 @@
         e.stopPropagation();
         menuOpen = false;
         menuEl.classList.remove("open");
-        showToast("Sending to dm-core...");
+        showToast("Sending to Download Manager...");
         chrome.runtime.sendMessage(
           {
             type: "DM_START_DOWNLOAD",
@@ -206,7 +206,7 @@
             pageTitle: document.title,
           },
           (res) => {
-            if (res?.ok) showToast(res.resp?.message || "Queued in dm-core!");
+            if (res?.ok) showToast(res.resp?.message || "Queued in Download Manager!");
             else showToast(`Error: ${res?.error || res?.resp?.message || "Daemon offline"}`, true);
           }
         );
@@ -305,7 +305,7 @@
           pageTitle: document.title,
         },
         (res) => {
-          btn.textContent = res?.ok ? "✓ Sent to dm-core" : "Error";
+          btn.textContent = res?.ok ? "✓ Sent to Download Manager" : "Error";
           setTimeout(() => (assetHost.style.display = "none"), 1500);
         }
       );

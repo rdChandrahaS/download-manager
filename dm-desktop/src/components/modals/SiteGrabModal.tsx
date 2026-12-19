@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { X } from "lucide-react";
+import { Download, Globe, Search, X } from "lucide-react";
 import type { GrabbedFile } from "../../types/download";
 import { FileIcon } from "../FileIcon";
 
@@ -75,7 +75,10 @@ export function SiteGrabModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal modal-xl" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h3>Site Grabber (Website Spider)</h3>
+          <div className="modal-title-group">
+            <Globe size={17} className="accent-icon" />
+            <h3>Site Grabber (Website Spider)</h3>
+          </div>
           <button type="button" className="btn icon-only" onClick={onClose}>
             <X size={16} />
           </button>
@@ -107,7 +110,7 @@ export function SiteGrabModal({
               />
             </label>
             <label>
-              Crawl Depth (1-3)
+              Crawl Depth (1–3)
               <input
                 type="number"
                 min={1}
@@ -128,7 +131,7 @@ export function SiteGrabModal({
               <span>Stay on same domain only</span>
             </label>
             <button type="submit" className="btn primary small" disabled={grabbing}>
-              {grabbing ? "Crawling..." : "Scan Site"}
+              <Search size={12} /> {grabbing ? "Crawling..." : "Scan Site"}
             </button>
           </div>
         </form>
@@ -159,7 +162,7 @@ export function SiteGrabModal({
                   disabled={selectedGrabCount === 0}
                   onClick={handleQueueSelected}
                 >
-                  Queue Selected ({selectedGrabCount})
+                  <Download size={12} /> Queue Selected ({selectedGrabCount})
                 </button>
               </div>
             </div>

@@ -1,8 +1,9 @@
 [package]
 name = "dm-desktop"
-version = "3.0.0"
-description = "A Tauri App"
-authors = ["you"]
+version = "3.1.0"
+description = "Download Manager — Cross-platform high-speed multi-connection desktop download manager"
+authors = ["rdchandrahas"]
+license = "MIT"
 edition = "2024"
 
 [lib]
@@ -26,7 +27,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
-	"Win32_Security",
+    "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_Threading",
 ] }

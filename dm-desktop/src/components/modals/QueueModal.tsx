@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { X } from "lucide-react";
+import { CalendarClock, Play, Save, Square, X } from "lucide-react";
 import type { QueueState } from "../../types/download";
 
 interface QueueModalProps {
@@ -41,7 +41,10 @@ export function QueueModal({
     <div className="modal-backdrop" onClick={onClose}>
       <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={handleSubmit}>
         <div className="modal-head">
-          <h3>Queue Scheduler &amp; Power Actions</h3>
+          <div className="modal-title-group">
+            <CalendarClock size={17} className="accent-icon" />
+            <h3>Queue Scheduler &amp; Power Actions</h3>
+          </div>
           <button type="button" className="btn icon-only" onClick={onClose}>
             <X size={16} />
           </button>
@@ -57,12 +60,13 @@ export function QueueModal({
             className={`btn small ${queueState?.running ? "danger" : "primary"}`}
             onClick={onToggleRun}
           >
+            {queueState?.running ? <Square size={11} /> : <Play size={11} />}
             {queueState?.running ? "Stop Queue" : "Start Queue Now"}
           </button>
         </div>
 
         <label>
-          Max Simultaneous Downloads (1-10)
+          Max Simultaneous Downloads (1–10)
           <input
             type="number"
             min={1}
@@ -98,7 +102,7 @@ export function QueueModal({
             onChange={(e) => setQPower(e.target.value as "none" | "suspend" | "power_off")}
           >
             <option value="none">Do Nothing</option>
-            <option value="suspend">Suspend Ubuntu (Sleep)</option>
+            <option value="suspend">Suspend / Sleep Computer</option>
             <option value="power_off">Power Off Computer</option>
           </select>
         </label>
@@ -115,7 +119,7 @@ export function QueueModal({
             Clear Times
           </button>
           <button type="submit" className="btn primary">
-            Save Schedule
+            <Save size={14} /> Save Schedule
           </button>
         </div>
       </form>

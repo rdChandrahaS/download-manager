@@ -29,6 +29,9 @@ export interface AppSettings {
   soundOnComplete: boolean;
   soundOnFail: boolean;
   soundOnQueueDone: boolean;
+  updateOwner: string;
+  updateRepo: string;
+  coffeeUrl: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -49,7 +52,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     Chrome: true,
     Edge: true,
     Brave: true,
-    Firefox: true,
+    Vivaldi: true,
+    Firefox: false,
   },
   fileTypes: "ZIP RAR 7Z EXE MSI DEB APPIMAGE MP4 MKV MP3 FLAC PDF ISO",
   excludeSites: "",
@@ -66,7 +70,32 @@ export const DEFAULT_SETTINGS: AppSettings = {
   soundOnComplete: false,
   soundOnFail: false,
   soundOnQueueDone: false,
+  updateOwner: "rdchandrahas",
+  updateRepo: "download-manager",
+  coffeeUrl: "https://buymeacoffee.com/rdchandrahas",
 };
+
+const LEGACY_CATEGORY_KEY_MAP: Record<string, string> = {
+  Video: "video",
+  Music: "audio",
+  Audio: "audio",
+  Compressed: "compressed",
+  Programs: "programs",
+  Documents: "documents",
+  Images: "images",
+};
+
+function normalizeCategoryPaths(raw: Record<string, unknown> | undefined): Record<string, string> {
+  const out: Record<string, string> = { ...DEFAULT_SETTINGS.categoryPaths };
+  if (!raw) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const mapped = LEGACY_CATEGORY_KEY_MAP[k] ?? k.toLowerCase();
+    if (mapped in out && typeof v === "string" && v.trim()) {
+      out[mapped] = v.trim();
+    }
+  }
+  return out;
+}
 
 function computeProxyFromFields(s: AppSettings): string {
   if (s.proxyMode === "none" || !s.proxyHost.trim()) {
@@ -136,16 +165,17 @@ export function loadSettings(): AppSettings {
     const merged: AppSettings = {
       ...DEFAULT_SETTINGS,
       ...parsed,
-      categoryPaths: {
-        ...DEFAULT_SETTINGS.categoryPaths,
-        ...(parsed.categoryPaths || {}),
-      },
+      categoryPaths: normalizeCategoryPaths(parsed.categoryPaths),
       browsers: {
         ...DEFAULT_SETTINGS.browsers,
         ...(parsed.browsers || {}),
       },
       siteLogins: normalizedLogins,
+      updateOwner: DEFAULT_SETTINGS.updateOwner,
+      updateRepo: DEFAULT_SETTINGS.updateRepo,
+      coffeeUrl: DEFAULT_SETTINGS.coffeeUrl,
     };
+    
 
     const computed = computeProxyFromFields(merged);
     merged.proxyUrl = computed || String(parsed.proxyUrl ?? "");

@@ -70,6 +70,24 @@ impl DownloadManager {
             .or_else(|| self.proxy_url.as_deref())
     }
 
+    fn expand_user_path(raw: &str) -> PathBuf {
+        let trimmed = raw.trim();
+        if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_default();
+            if !home.is_empty() {
+                let rest = trimmed.trim_start_matches('~').trim_start_matches(['/', '\\']);
+                return if rest.is_empty() {
+                    PathBuf::from(home)
+                } else {
+                    PathBuf::from(home).join(rest)
+                };
+            }
+        }
+        PathBuf::from(trimmed)
+    }
+
     fn temp_dir() -> Result<PathBuf> {
         let dir = crate::os::data_dir()?.join("tmp");
         std::fs::create_dir_all(&dir)?;
@@ -426,7 +444,7 @@ impl DownloadManager {
         }
 
         self.db.set_status(id, DownloadStatus::Downloading)?;
-        let _ = self.spawn_single_task(id, connections.max(1), 0, None).await?;
+        let _ = self.spawn_single_task(id, connections.max(1), 0, proxy_url.clone()).await?;
 
         Ok(RpcResponse::Ok {
             message: format!("Link refreshed — resuming task #{} from saved offsets", id),
@@ -452,14 +470,29 @@ impl DownloadManager {
         let _active_proxy = self.effective_proxy(proxy_url.as_deref());
         let info = self.engine.probe(&url, &headers, referer.as_deref(), self.effective_proxy(proxy_url.as_deref())).await?;
 
-        let filepath = match output {
-            Some(path) => path,
+        let chosen_name = filename
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| muxer::sanitize_keep_ext(&s))
+            .unwrap_or_else(|| muxer::sanitize_keep_ext(&info.filename));
+
+        let filepath = match output.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(raw_path) => {
+                let expanded = Self::expand_user_path(&raw_path);
+                let is_dir_hint = raw_path.ends_with('/')
+                    || raw_path.ends_with('\\')
+                    || expanded.is_dir()
+                    || expanded.extension().is_none();
+                if is_dir_hint {
+                    let _ = std::fs::create_dir_all(&expanded);
+                    Self::unique_filepath(&expanded, &chosen_name)
+                        .to_string_lossy()
+                        .to_string()
+                } else {
+                    expanded.to_string_lossy().to_string()
+                }
+            }
             None => {
                 let dl_dir = crate::os::downloads_dir();
-                let chosen_name = filename
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| muxer::sanitize_keep_ext(&s))
-                    .unwrap_or_else(|| muxer::sanitize_keep_ext(&info.filename));
                 Self::unique_filepath(&dl_dir, &chosen_name)
                     .to_string_lossy()
                     .to_string()

@@ -33,6 +33,7 @@ pub fn platform_install_bridge(
         ".config/chromium/NativeMessagingHosts",
         ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
         ".config/microsoft-edge/NativeMessagingHosts",
+        ".config/vivaldi/NativeMessagingHosts",
     ];
     for rel in targets {
         let dir = PathBuf::from(&home).join(rel);
@@ -41,7 +42,7 @@ pub fn platform_install_bridge(
             .map_err(|e| e.to_string())?;
     }
     Ok(format!(
-        "Linked Chrome, Chromium, Brave & Edge to {}",
+        "Linked Chrome, Chromium, Brave, Edge & Vivaldi to {}",
         bridge_bin.display()
     ))
 }
@@ -62,7 +63,7 @@ pub fn platform_set_autostart(enabled: bool) -> Result<bool, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let desktop = format!(
-            "[Desktop Entry]\nType=Application\nName=DM-Core Download Manager\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nName=Download Manager\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
             exe.display()
         );
         std::fs::write(&entry, desktop).map_err(|e| e.to_string())?;
@@ -73,7 +74,12 @@ pub fn platform_set_autostart(enabled: bool) -> Result<bool, String> {
 }
 
 pub fn platform_open_path(target: &PathBuf) -> Result<(), String> {
-    Command::new("xdg-open")
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    Command::new(opener)
         .arg(target)
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -81,7 +87,12 @@ pub fn platform_open_path(target: &PathBuf) -> Result<(), String> {
 }
 
 pub fn platform_open_url(url: &str) -> Result<(), String> {
-    Command::new("xdg-open")
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    Command::new(opener)
         .arg(url)
         .spawn()
         .map_err(|e| e.to_string())?;

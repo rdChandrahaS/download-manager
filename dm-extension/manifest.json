@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "DM-Core Runtime Media & File Catcher",
-  "version": "0.2.0",
-  "description": "IDM-style runtime video, audio, and custom file-extension catcher for YouTube, Instagram, Bilibili, and any website.",
+  "name": "Download Manager — Media & File Catcher",
+  "version": "3.1.0",
+  "description": "High-speed runtime video, audio, and file-extension catcher for Download Manager on YouTube, Instagram, Bilibili, and any website.",
   "permissions": [
     "webRequest",
     "cookies",
@@ -15,7 +15,7 @@
     "<all_urls>"
   ],
   "action": {
-    "default_title": "DM-Core Settings",
+    "default_title": "Download Manager Settings",
     "default_popup": "popup.html"
   },
   "background": {

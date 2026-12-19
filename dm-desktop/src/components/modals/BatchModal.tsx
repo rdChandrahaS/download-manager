@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { X } from "lucide-react";
+import { ListPlus, X } from "lucide-react";
 
 interface BatchModalProps {
   onSubmit: (patternOrUrls: string, startImmediately: boolean) => Promise<void>;
@@ -31,7 +31,10 @@ export function BatchModal({ onSubmit, onClose }: BatchModalProps) {
         onSubmit={handleSubmit}
       >
         <div className="modal-head">
-          <h3>Batch Download Generator</h3>
+          <div className="modal-title-group">
+            <ListPlus size={17} className="accent-icon" />
+            <h3>Batch Download Generator</h3>
+          </div>
           <button type="button" className="btn icon-only" onClick={onClose}>
             <X size={16} />
           </button>
@@ -62,7 +65,7 @@ export function BatchModal({ onSubmit, onClose }: BatchModalProps) {
             Cancel
           </button>
           <button type="submit" className="btn primary" disabled={submitting}>
-            {submitting ? "Adding..." : "Add to Queue"}
+            <ListPlus size={14} /> {submitting ? "Adding..." : "Add to Queue"}
           </button>
         </div>
       </form>

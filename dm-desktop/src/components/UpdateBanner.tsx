@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { ArrowUpCircle, CheckCircle2, ExternalLink, RefreshCw, X } from "lucide-react";
 
 export interface ReleaseUpdateInfo {
   current_version: string;
@@ -14,63 +15,151 @@ export interface ReleaseUpdateInfo {
 interface UpdateBannerProps {
   owner: string;
   repo: string;
+  compact?: boolean;
+  onNotify?: (text: string, isError?: boolean) => void;
 }
 
-export function UpdateBanner({ owner, repo }: UpdateBannerProps) {
+export function UpdateBanner({ owner, repo, compact = false, onNotify }: UpdateBannerProps) {
   const [info, setInfo] = useState<ReleaseUpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [modalOpen, setModalOpen] = useState(false);
 
-  const checkUpdates = async () => {
-    setChecking(true);
-    setError(null);
+  const checkUpdates = useCallback(
+    async (manual = false) => {
+      if (!owner.trim() || !repo.trim()) return;
+      setChecking(true);
+      setError(null);
+      try {
+        const res = await invoke<ReleaseUpdateInfo>("check_for_update", {
+          owner: owner.trim(),
+          repo: repo.trim(),
+        });
+        setInfo(res);
+        if (manual) {
+          if (res.update_available) {
+            setModalOpen(true);
+            onNotify?.(`Update v${res.latest_version} is available!`);
+          } else {
+            onNotify?.(`Download Manager v${res.current_version} is up to date.`);
+          }
+        }
+      } catch (err) {
+        const msg = String(err);
+        setError(msg);
+        if (manual) {
+          onNotify?.(`Update check failed: ${msg}`, true);
+        }
+      } finally {
+        setChecking(false);
+      }
+    },
+    [owner, repo, onNotify]
+  );
+
+  useEffect(() => {
+    checkUpdates(false);
+  }, [checkUpdates]);
+
+  const handleOpenLink = async (url: string) => {
     try {
-      const res = await invoke<ReleaseUpdateInfo>("check_for_update", {
-        owner,
-        repo,
-      });
-      setInfo(res);
+      await invoke("open_external_url", { url });
     } catch (err) {
-      setError(String(err));
-    } finally {
-      setChecking(false);
+      onNotify?.(String(err), true);
     }
   };
 
-  useEffect(() => {
-    checkUpdates();
-  }, [owner, repo]);
-
-  const handleUpdateClick = async () => {
-    if (!info) return;
-    const targetUrl = info.asset_url || info.release_url;
-    await invoke("open_url", { url: targetUrl });
-  };
-
   return (
-    <div className="flex items-center gap-2 text-sm">
-      {info?.update_available ? (
-        <button
-          type="button"
-          onClick={handleUpdateClick}
-          title={info.notes || `Release v${info.latest_version}`}
-          className="px-3 py-1 rounded bg-blue-600 text-white font-medium hover:bg-blue-700 transition-colors"
-        >
-          {info.is_major_or_minor
-            ? `Update to v${info.latest_version} (Major/Minor)`
-            : `Update to v${info.latest_version}`}
-        </button>
-      ) : (
-        <button
-          type="button"
-          onClick={checkUpdates}
-          disabled={checking}
-          title={error ? `Update check failed: ${error}` : "Check GitHub for updates"}
-          className="px-2.5 py-1 rounded border text-xs opacity-85 hover:opacity-100 disabled:opacity-50"
-        >
-          {checking ? "Checking..." : `v${info?.current_version ?? "3.0.0"}`}
-        </button>
+    <>
+      <div className="update-banner">
+        {info?.update_available ? (
+          <button
+            type="button"
+            onClick={() => setModalOpen(true)}
+            title={info.notes || `Release v${info.latest_version}`}
+            className="update-pill update-pill-available"
+          >
+            <ArrowUpCircle size={13} />
+            <span>
+              {compact
+                ? `v${info.latest_version}`
+                : `Update v${info.latest_version}`}
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => checkUpdates(true)}
+            disabled={checking}
+            title={error ? `Update check failed: ${error}` : "Check GitHub Releases for updates"}
+            className="update-pill"
+          >
+            <RefreshCw size={12} className={checking ? "spin" : ""} />
+            <span>
+              {checking
+                ? "Checking..."
+                : compact
+                ? `v${info?.current_version ?? "3.1.0"}`
+                : `v${info?.current_version ?? "3.1.0"} · Check Updates`}
+            </span>
+          </button>
+        )}
+      </div>
+
+      {modalOpen && info && (
+        <div className="modal-backdrop" onClick={() => setModalOpen(false)}>
+          <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <div className="modal-title-group">
+                <ArrowUpCircle size={18} className="accent-icon" />
+                <h3>Update Available — v{info.latest_version}</h3>
+              </div>
+              <button
+                type="button"
+                className="btn icon-only"
+                onClick={() => setModalOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="update-meta-row">
+              <span className="pill pill-queued">Current: v{info.current_version}</span>
+              <span className="pill pill-completed">
+                <CheckCircle2 size={11} /> Latest: v{info.latest_version}
+              </span>
+              {info.is_major_or_minor && (
+                <span className="pill pill-downloading">Feature Release</span>
+              )}
+            </div>
+
+            {info.notes ? (
+              <div className="release-notes-box">{info.notes}</div>
+            ) : (
+              <p className="modal-hint">
+                A newer release of Download Manager is ready on GitHub Releases.
+              </p>
+            )}
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => handleOpenLink(info.release_url)}
+              >
+                <ExternalLink size={13} /> Release Page
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => handleOpenLink(info.asset_url || info.release_url)}
+              >
+                <ArrowUpCircle size={14} /> Download Installer
+              </button>
+            </div>
+          </div>
+        </div>
       )}
-    </div>
+    </>
   );
 }

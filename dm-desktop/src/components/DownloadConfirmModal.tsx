@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { X } from "lucide-react";
+import { CalendarClock, Download, Folder, Link, X } from "lucide-react";
 import { FileIcon, getExtension } from "./FileIcon";
 import type { AppSettings } from "./settingsStore";
 
 interface DownloadConfirmModalProps {
   settings: AppSettings;
+  initialUrl?: string;
   onUpdateCategoryPath: (category: string, folder: string) => void;
   onStartNow: (payload: {
     url: string;
@@ -17,17 +18,25 @@ interface DownloadConfirmModalProps {
   onClose: () => void;
 }
 
-const CATEGORIES = ["General", "Compressed", "Documents", "Music", "Programs", "Video", "Images"];
+const CATEGORIES: { key: string; label: string }[] = [
+  { key: "general", label: "General" },
+  { key: "compressed", label: "Compressed" },
+  { key: "documents", label: "Documents" },
+  { key: "audio", label: "Music & Audio" },
+  { key: "programs", label: "Programs" },
+  { key: "video", label: "Video" },
+  { key: "images", label: "Images" },
+];
 
 function guessCategoryFromUrl(url: string): string {
   const ext = getExtension(url);
-  if (["mp4", "mkv", "webm", "flv", "avi", "mov"].includes(ext)) return "Video";
-  if (["mp3", "m4a", "flac", "wav", "ogg", "aac"].includes(ext)) return "Music";
-  if (["zip", "rar", "7z", "tar", "gz", "xz"].includes(ext)) return "Compressed";
-  if (["deb", "rpm", "appimage", "exe", "msi", "iso"].includes(ext)) return "Programs";
-  if (["pdf", "doc", "docx", "xls", "xlsx", "txt", "md"].includes(ext)) return "Documents";
-  if (["jpg", "jpeg", "png", "webp", "gif", "svg"].includes(ext)) return "Images";
-  return "General";
+  if (["mp4", "mkv", "webm", "flv", "avi", "mov"].includes(ext)) return "video";
+  if (["mp3", "m4a", "flac", "wav", "ogg", "aac", "opus"].includes(ext)) return "audio";
+  if (["zip", "rar", "7z", "tar", "gz", "xz", "bz2"].includes(ext)) return "compressed";
+  if (["deb", "rpm", "appimage", "exe", "msi", "dmg", "iso"].includes(ext)) return "programs";
+  if (["pdf", "doc", "docx", "xls", "xlsx", "txt", "md", "csv"].includes(ext)) return "documents";
+  if (["jpg", "jpeg", "png", "webp", "gif", "svg", "bmp"].includes(ext)) return "images";
+  return "general";
 }
 
 function guessFilenameFromUrl(url: string): string {
@@ -40,52 +49,60 @@ function guessFilenameFromUrl(url: string): string {
   }
 }
 
+function resolveFolderForCategory(catKey: string, settings: AppSettings): string {
+  if (catKey !== "general" && settings.categoryPaths[catKey]?.trim()) {
+    return settings.categoryPaths[catKey].trim();
+  }
+  return settings.defaultDownloadDir.trim() || "";
+}
+
 export function DownloadConfirmModal({
   settings,
+  initialUrl = "",
   onUpdateCategoryPath,
   onStartNow,
   onDownloadLater,
   onClose,
 }: DownloadConfirmModalProps) {
-  const [url, setUrl] = useState("");
-  const [category, setCategory] = useState("General");
+  const [url, setUrl] = useState(initialUrl);
+  const [category, setCategory] = useState("general");
   const [filename, setFilename] = useState("");
-  const [folder, setFolder] = useState(settings.categoryPaths.General || "~/Downloads");
+  const [folder, setFolder] = useState(() => resolveFolderForCategory("general", settings));
   const [rememberPath, setRememberPath] = useState(true);
-  const [description, setDescription] = useState("");
+  const [connections, setConnections] = useState(settings.defaultConnections);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (!url.trim()) return;
     const guessedCat = guessCategoryFromUrl(url);
     setCategory(guessedCat);
-    setFolder(settings.categoryPaths[guessedCat] || "~/Downloads");
+    setFolder(resolveFolderForCategory(guessedCat, settings));
     const guessedName = guessFilenameFromUrl(url);
     if (guessedName) setFilename(guessedName);
-  }, [url, settings.categoryPaths]);
+  }, [url, settings]);
 
   function handleCategoryChange(nextCat: string) {
     setCategory(nextCat);
-    setFolder(settings.categoryPaths[nextCat] || "~/Downloads");
+    setFolder(resolveFolderForCategory(nextCat, settings));
   }
 
-  const saveAsPreview = filename
-    ? `${folder.replace(/\/+$/, "")}/${filename}`
-    : `${folder.replace(/\/+$/, "")}/`;
+  const categoryLabel =
+    CATEGORIES.find((c) => c.key === category)?.label || "General";
 
   async function handleStart(e: React.FormEvent) {
     e.preventDefault();
     if (!url.trim()) return;
     setSubmitting(true);
     try {
-      if (rememberPath && folder.trim()) {
-        onUpdateCategoryPath(category, folder.trim());
+      const trimmedFolder = folder.trim();
+      if (rememberPath && trimmedFolder && category !== "general") {
+        onUpdateCategoryPath(category, trimmedFolder);
       }
       await onStartNow({
         url: url.trim(),
-        output: null,
+        output: trimmedFolder || null,
         filename: filename.trim() || null,
-        connections: settings.defaultConnections,
+        connections,
         limitKbps: settings.defaultSpeedLimit,
       });
       onClose();
@@ -107,9 +124,16 @@ export function DownloadConfirmModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <form className="modal modal-wide" onClick={(e) => e.stopPropagation()} onSubmit={handleStart}>
+      <form
+        className="modal modal-wide"
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={handleStart}
+      >
         <div className="modal-head">
-          <h3>Download File Info</h3>
+          <div className="modal-title-group">
+            <Link size={17} className="accent-icon" />
+            <h3>New Download</h3>
+          </div>
           <button type="button" className="btn icon-only" onClick={onClose}>
             <X size={16} />
           </button>
@@ -118,7 +142,7 @@ export function DownloadConfirmModal({
         <div className="confirm-grid">
           <div className="confirm-fields">
             <label>
-              URL
+              Download URL
               <input
                 type="url"
                 required
@@ -129,16 +153,36 @@ export function DownloadConfirmModal({
               />
             </label>
 
-            <label>
-              Category
-              <select value={category} onChange={(e) => handleCategoryChange(e.target.value)}>
-                {CATEGORIES.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="modal-row">
+              <label>
+                Category
+                <select
+                  value={category}
+                  onChange={(e) => handleCategoryChange(e.target.value)}
+                >
+                  {CATEGORIES.map((c) => (
+                    <option key={c.key} value={c.key}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                Connections (1–16)
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={connections}
+                  onChange={(e) =>
+                    setConnections(
+                      Math.min(16, Math.max(1, parseInt(e.target.value || "8", 10)))
+                    )
+                  }
+                />
+              </label>
+            </div>
 
             <label>
               Save As (filename)
@@ -151,38 +195,34 @@ export function DownloadConfirmModal({
             </label>
 
             <div className="remember-box">
-              <label className="setup-check">
-                <input
-                  type="checkbox"
-                  checked={rememberPath}
-                  onChange={(e) => setRememberPath(e.target.checked)}
-                />
-                <span>Remember this path for "{category}" category</span>
-              </label>
+              <div className="setup-row-plain">
+                <Folder size={13} className="muted-icon" />
+                <span className="settings-group-title">Destination Folder (blank = system Downloads)</span>
+              </div>
               <input
                 type="text"
+                placeholder="Default system Downloads folder"
                 value={folder}
                 onChange={(e) => setFolder(e.target.value)}
-                title={saveAsPreview}
               />
+              {category !== "general" && (
+                <label className="setup-check">
+                  <input
+                    type="checkbox"
+                    checked={rememberPath}
+                    onChange={(e) => setRememberPath(e.target.checked)}
+                  />
+                  <span>Remember this folder for "{categoryLabel}"</span>
+                </label>
+              )}
             </div>
-
-            <label>
-              Description (optional)
-              <input
-                type="text"
-                placeholder="Notes about this download..."
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-              />
-            </label>
           </div>
 
           <div className="confirm-preview">
             <div className="confirm-icon-box">
               <FileIcon filename={filename || url || "file"} size={44} />
             </div>
-            <div className="confirm-cat-lbl">{category}</div>
+            <div className="confirm-cat-lbl">{categoryLabel}</div>
             <div className="confirm-ext-lbl">
               {getExtension(filename || url).toUpperCase() || "FILE"}
             </div>
@@ -196,10 +236,10 @@ export function DownloadConfirmModal({
             disabled={submitting || !url.trim()}
             onClick={handleLater}
           >
-            Download Later
+            <CalendarClock size={14} /> Download Later
           </button>
           <button type="submit" className="btn primary" disabled={submitting}>
-            {submitting ? "Probing..." : "Start Download"}
+            <Download size={14} /> {submitting ? "Probing..." : "Start Download"}
           </button>
           <button type="button" className="btn" onClick={onClose}>
             Cancel

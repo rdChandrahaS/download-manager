@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { ExternalLink, X } from "lucide-react";
+import { ExternalLink, Link2, RefreshCw, X } from "lucide-react";
 import type { TaskSummary } from "../../types/download";
 import { basename, formatBytes } from "../../utils/format";
 
@@ -39,7 +39,10 @@ export function RefreshUrlModal({
         onSubmit={handleSubmit}
       >
         <div className="modal-head">
-          <h3>Refresh Expired Download Link (#{task.id})</h3>
+          <div className="modal-title-group">
+            <Link2 size={17} className="accent-icon" />
+            <h3>Refresh Expired Download Link (#{task.id})</h3>
+          </div>
           <button type="button" className="btn icon-only" onClick={onClose}>
             <X size={16} />
           </button>
@@ -76,6 +79,7 @@ export function RefreshUrlModal({
             Cancel
           </button>
           <button type="submit" className="btn primary" disabled={submitting}>
+            <RefreshCw size={14} className={submitting ? "spin" : ""} />
             {submitting ? "Verifying..." : "Verify & Resume"}
           </button>
         </div>

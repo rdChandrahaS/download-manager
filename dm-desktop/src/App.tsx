@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, CheckCircle2, Wifi, WifiOff } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, CheckCircle2, DownloadCloud, Wifi, WifiOff } from "lucide-react";
 import { DownloadConfirmModal } from "./components/DownloadConfirmModal";
 import { DownloadsTable } from "./components/DownloadsTable";
 import { InspectorPanel } from "./components/InspectorPanel";
@@ -7,11 +7,11 @@ import { BatchModal } from "./components/modals/BatchModal";
 import { QueueModal } from "./components/modals/QueueModal";
 import { RefreshUrlModal } from "./components/modals/RefreshUrlModal";
 import { SiteGrabModal } from "./components/modals/SiteGrabModal";
+import { SupportModal } from "./components/modals/SupportModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { loadSettings, saveSettings, type AppSettings } from "./components/settingsStore";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
-import { UpdateBanner } from "./components/UpdateBanner";
 import { useDownloadEngine } from "./hooks/useDownloadEngine";
 import type { CategoryKey } from "./types/download";
 import { basename, formatBytes, getFileCategory } from "./utils/format";
@@ -23,18 +23,29 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [search, setSearch] = useState("");
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const [addOpen, setAddOpen] = useState(false);
+  const [droppedUrl, setDroppedUrl] = useState("");
+  const [dragActive, setDragActive] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   const [refreshOpen, setRefreshOpen] = useState(false);
   const [grabOpen, setGrabOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
   const [globalLimit, setGlobalLimit] = useState("0");
 
   const showToast = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
-    setTimeout(() => setToast(null), 3500);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3500);
   }, []);
 
   const clearSelection = useCallback(() => {
@@ -44,6 +55,7 @@ export default function App() {
   const {
     tasks,
     liveMap,
+    speedHistoryMap,
     daemonOnline,
     extractorOnline,
     queueState,
@@ -63,6 +75,7 @@ export default function App() {
     resumeTask,
     removeTask,
     applyGlobalLimit,
+    setTaskLimit,
     openPath,
     openExternalUrl,
     linkBrowser,
@@ -74,10 +87,14 @@ export default function App() {
     saveSettings(settings);
   }, [settings]);
 
+  const cleanTasks = useMemo(
+    () => tasks.filter((t) => !basename(t.filepath).startsWith(".dm_")),
+    [tasks]
+  );
+
   const visibleTasks = useMemo(() => {
-    return tasks.filter((t) => {
+    return cleanTasks.filter((t) => {
       const name = basename(t.filepath);
-      if (name.startsWith(".dm_")) return false;
       if (search.trim() && !name.toLowerCase().includes(search.toLowerCase())) return false;
 
       if (category === "all") return true;
@@ -87,12 +104,11 @@ export default function App() {
       if (category === "completed") return t.status === "COMPLETED";
       return getFileCategory(t.filepath) === category;
     });
-  }, [tasks, category, search]);
+  }, [cleanTasks, category, search]);
 
   const counts = useMemo(() => {
-    const clean = tasks.filter((t) => !basename(t.filepath).startsWith(".dm_"));
     const c: Record<CategoryKey, number> = {
-      all: clean.length,
+      all: cleanTasks.length,
       downloading: 0,
       queued: 0,
       unfinished: 0,
@@ -104,7 +120,7 @@ export default function App() {
       documents: 0,
       images: 0,
     };
-    for (const t of clean) {
+    for (const t of cleanTasks) {
       if (t.status === "DOWNLOADING") c.downloading++;
       if (t.status === "QUEUED") c.queued++;
       if (t.status === "PAUSED" || t.status === "FAILED") c.unfinished++;
@@ -113,7 +129,18 @@ export default function App() {
       if (fc !== "all") c[fc]++;
     }
     return c;
-  }, [tasks]);
+  }, [cleanTasks]);
+
+  const totalDownloadedBytes = useMemo(() => {
+    return cleanTasks.reduce((sum, t) => {
+      const live = liveMap[t.id];
+      const done =
+        t.status === "COMPLETED" && (live?.total_size ?? t.total_size)
+          ? live?.total_size ?? t.total_size ?? 0
+          : live?.downloaded_bytes ?? t.downloaded_bytes;
+      return sum + done;
+    }, 0);
+  }, [cleanTasks, liveMap]);
 
   const selectedTask = useMemo(
     () => tasks.find((t) => t.id === selectedId) || null,
@@ -127,6 +154,72 @@ export default function App() {
       .reduce((sum, p) => sum + p.speed_bps, 0);
   }, [liveMap]);
 
+  const anyModalOpen =
+    addOpen || batchOpen || queueOpen || refreshOpen || grabOpen || setupOpen || supportOpen;
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if (e.key === "Escape" && anyModalOpen) {
+        setAddOpen(false);
+        setBatchOpen(false);
+        setQueueOpen(false);
+        setRefreshOpen(false);
+        setGrabOpen(false);
+        setSetupOpen(false);
+        setSupportOpen(false);
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey) {
+        const k = e.key.toLowerCase();
+        if (k === "n") {
+          e.preventDefault();
+          setDroppedUrl("");
+          setAddOpen(true);
+        } else if (k === "b") {
+          e.preventDefault();
+          setBatchOpen(true);
+        } else if (k === "g") {
+          e.preventDefault();
+          setGrabOpen(true);
+        } else if (k === "f") {
+          e.preventDefault();
+          searchInputRef.current?.focus();
+        } else if (k === ",") {
+          e.preventDefault();
+          setSetupOpen(true);
+        }
+        return;
+      }
+
+      if (inInput || anyModalOpen || !selectedTask) return;
+
+      if (e.key === " ") {
+        e.preventDefault();
+        if (selectedTask.status === "DOWNLOADING") {
+          pauseTask(selectedTask.id);
+        } else if (selectedTask.status !== "COMPLETED") {
+          resumeTask(selectedTask.id);
+        }
+      } else if (e.key === "Delete") {
+        e.preventDefault();
+        removeTask(selectedTask.id, false);
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [anyModalOpen, selectedTask, pauseTask, resumeTask, removeTask]);
+
   function toggleTheme() {
     setSettings((prev) => ({ ...prev, theme: prev.theme === "dark" ? "light" : "dark" }));
   }
@@ -138,22 +231,85 @@ export default function App() {
     }));
   }
 
+  const handleCopyUrl = useCallback(
+    async (url: string) => {
+      try {
+        await navigator.clipboard.writeText(url);
+        showToast("Download URL copied to clipboard");
+      } catch {
+        showToast("Unable to access clipboard", true);
+      }
+    },
+    [showToast]
+  );
+
+  const handleExportUrls = useCallback(() => {
+    const urls = cleanTasks.map((t) => t.url).filter(Boolean);
+    if (!urls.length) {
+      showToast("No download URLs to export", true);
+      return;
+    }
+    const blob = new Blob([urls.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "download-manager-urls.txt";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${urls.length} URL(s)`);
+  }, [cleanTasks, showToast]);
+
+  const repoUrl = `https://github.com/${settings.updateOwner}/${settings.updateRepo}`;
+
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!dragActive) setDragActive(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragActive(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragActive(false);
+        const text = (
+          e.dataTransfer.getData("text/uri-list") ||
+          e.dataTransfer.getData("text/plain") ||
+          ""
+        ).trim();
+        const firstUrl = text
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.startsWith("http://") || l.startsWith("https://"));
+        if (firstUrl) {
+          setDroppedUrl(firstUrl);
+          setAddOpen(true);
+        }
+      }}
+    >
       <Toolbar
         selectedTask={selectedTask}
         downloadingCount={counts.downloading}
         completedCount={counts.completed}
         queuedCount={counts.queued}
         queueRunning={!!queueState?.running}
+        totalSpeedBps={totalSpeedBps}
         globalLimit={globalLimit}
         search={search}
+        searchInputRef={searchInputRef}
         theme={settings.theme}
+        updateOwner={settings.updateOwner}
+        updateRepo={settings.updateRepo}
         onGlobalLimitChange={setGlobalLimit}
         onApplyGlobalLimit={() => applyGlobalLimit(globalLimit)}
         onSearchChange={setSearch}
         onToggleTheme={toggleTheme}
-        onOpenAdd={() => setAddOpen(true)}
+        onOpenAdd={() => {
+          setDroppedUrl("");
+          setAddOpen(true);
+        }}
         onResumeSelected={() => selectedTask && resumeTask(selectedTask.id)}
         onPauseSelected={() => selectedTask && pauseTask(selectedTask.id)}
         onStopAll={stopAllTasks}
@@ -166,13 +322,17 @@ export default function App() {
         onOpenFolder={() => selectedTask && openPath(selectedTask.filepath, true)}
         onRefreshList={refreshList}
         onOpenSettings={() => setSetupOpen(true)}
+        onOpenSupport={() => setSupportOpen(true)}
+        onNotify={showToast}
       />
 
       <div className="workspace">
         <Sidebar
           activeCategory={category}
           counts={counts}
+          totalDownloadedBytes={totalDownloadedBytes}
           onSelectCategory={setCategory}
+          onOpenSupport={() => setSupportOpen(true)}
         />
 
         <main className="main-pane">
@@ -182,16 +342,35 @@ export default function App() {
             selectedId={selectedId}
             daemonOnline={daemonOnline}
             onSelectTask={setSelectedId}
+            onResumeTask={resumeTask}
+            onPauseTask={pauseTask}
+            onRemoveTask={removeTask}
+            onOpenRefreshUrl={(id) => {
+              setSelectedId(id);
+              setRefreshOpen(true);
+            }}
             onOpenCompletedFile={(filepath) => openPath(filepath, false)}
+            onOpenFolder={(filepath) => openPath(filepath, true)}
+            onCopyUrl={handleCopyUrl}
+            onOpenAdd={() => {
+              setDroppedUrl("");
+              setAddOpen(true);
+            }}
+            onOpenBatch={() => setBatchOpen(true)}
+            onOpenGrab={() => setGrabOpen(true)}
           />
 
           {selectedTask && (
             <InspectorPanel
               task={selectedTask}
               live={selectedLive}
+              speedHistory={speedHistoryMap[selectedTask.id] || []}
               onOpenRefreshUrl={() => setRefreshOpen(true)}
               onOpenFile={(filepath) => openPath(filepath, false)}
+              onOpenFolder={(filepath) => openPath(filepath, true)}
               onDeleteFile={(id) => removeTask(id, true)}
+              onCopyUrl={handleCopyUrl}
+              onSetTaskLimit={setTaskLimit}
             />
           )}
         </main>
@@ -201,35 +380,46 @@ export default function App() {
         <div className="status-left">
           <span className={`daemon-dot ${daemonOnline ? "online" : "offline"}`}>
             {daemonOnline ? <Wifi size={13} /> : <WifiOff size={13} />}
-            {daemonOnline ? "dm-core connected" : "dm-core offline"}
+            {daemonOnline ? "Engine Connected" : "Engine Offline"}
           </span>
-          <span
-            className={`daemon-dot ${extractorOnline ? "online" : "offline"}`}
-            style={{ marginLeft: 14 }}
-          >
+          <span className={`daemon-dot ${extractorOnline ? "online" : "offline"}`}>
             {extractorOnline ? <Wifi size={13} /> : <WifiOff size={13} />}
-            {extractorOnline ? "dm-extractor online" : "dm-extractor offline"}
+            {extractorOnline ? "Media Extractor Online" : "Media Extractor Offline"}
           </span>
           {queueState?.running && (
-            <span className="queue-pill-live" style={{ marginLeft: 14 }}>
+            <span className="queue-pill-live">
               Queue Active ({queueState.queued_count} waiting)
             </span>
           )}
         </div>
         <div className="status-right">
-          <UpdateBanner owner="YOUR_GITHUB_OWNER" repo="YOUR_GITHUB_REPO" />
           <span>Active: {counts.downloading}</span>
-          <span>Total Speed: {formatBytes(totalSpeedBps)}/s</span>
+          <span>Completed: {counts.completed}</span>
+          <span className="mono">Speed: {formatBytes(totalSpeedBps)}/s</span>
         </div>
       </footer>
+
+      {dragActive && (
+        <div className="drop-overlay">
+          <div className="drop-overlay-card">
+            <DownloadCloud size={36} />
+            <strong>Drop URL to Download</strong>
+            <span>Release anywhere to open the New Download dialog</span>
+          </div>
+        </div>
+      )}
 
       {addOpen && (
         <DownloadConfirmModal
           settings={settings}
+          initialUrl={droppedUrl}
           onUpdateCategoryPath={handleUpdateCategoryPath}
           onStartNow={startNow}
           onDownloadLater={downloadLater}
-          onClose={() => setAddOpen(false)}
+          onClose={() => {
+            setAddOpen(false);
+            setDroppedUrl("");
+          }}
         />
       )}
 
@@ -309,7 +499,22 @@ export default function App() {
           }}
           onToggleAutostart={toggleAutostart}
           onLinkBrowser={linkBrowser}
+          onOpenSupport={() => {
+            setSetupOpen(false);
+            setSupportOpen(true);
+          }}
+          onExportUrls={handleExportUrls}
+          onNotify={showToast}
           onClose={() => setSetupOpen(false)}
+        />
+      )}
+
+      {supportOpen && (
+        <SupportModal
+          coffeeUrl={settings.coffeeUrl}
+          repoUrl={repoUrl}
+          onOpenExternalUrl={openExternalUrl}
+          onClose={() => setSupportOpen(false)}
         />
       )}
 

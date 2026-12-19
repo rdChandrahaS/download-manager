@@ -399,13 +399,13 @@ pub fn run() {
         .setup(|app| {
             ensure_sidecars_running(app.handle());
 
-            let show_item = MenuItem::with_id(app, "show", "Show DM-Core", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(app, "show", "Show Download Manager", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("DM-Core Download Manager")
+                .tooltip("Download Manager")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(w) = app.get_webview_window("main") {

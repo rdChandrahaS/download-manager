@@ -1,6 +1,22 @@
-import { useState } from "react";
-import { X, Plus, Trash2 } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import {
+  Coffee,
+  Download,
+  FileCode2,
+  FolderOpen,
+  Info,
+  KeyRound,
+  Link2,
+  Network,
+  Plus,
+  Shield,
+  Sliders,
+  Trash2,
+  Volume2,
+  X,
+} from "lucide-react";
 import type { AppSettings } from "./settingsStore";
+import { UpdateBanner } from "./UpdateBanner";
 
 type SettingsTab =
   | "general"
@@ -10,7 +26,8 @@ type SettingsTab =
   | "connection"
   | "proxy"
   | "logins"
-  | "sounds";
+  | "sounds"
+  | "about";
 
 interface SettingsModalProps {
   settings: AppSettings;
@@ -20,18 +37,22 @@ interface SettingsModalProps {
   onSave: (next: AppSettings) => void;
   onToggleAutostart: (enabled: boolean) => void;
   onLinkBrowser: (extId: string) => Promise<void>;
+  onOpenSupport: () => void;
+  onExportUrls: () => void;
+  onNotify: (text: string, isError?: boolean) => void;
   onClose: () => void;
 }
 
-const TABS: { key: SettingsTab; label: string }[] = [
-  { key: "general", label: "General" },
-  { key: "file_types", label: "File Types" },
-  { key: "save_to", label: "Save to" },
-  { key: "downloads", label: "Downloads" },
-  { key: "connection", label: "Connection" },
-  { key: "proxy", label: "Proxy / Socks" },
-  { key: "logins", label: "Sites Logins" },
-  { key: "sounds", label: "Sounds" },
+const TABS: { key: SettingsTab; label: string; icon: ReactNode }[] = [
+  { key: "general", label: "General", icon: <Sliders size={13} /> },
+  { key: "file_types", label: "File Types", icon: <FileCode2 size={13} /> },
+  { key: "save_to", label: "Save To", icon: <FolderOpen size={13} /> },
+  { key: "downloads", label: "Downloads", icon: <Download size={13} /> },
+  { key: "connection", label: "Connection", icon: <Network size={13} /> },
+  { key: "proxy", label: "Proxy / SOCKS", icon: <Shield size={13} /> },
+  { key: "logins", label: "Site Logins", icon: <KeyRound size={13} /> },
+  { key: "sounds", label: "Sounds", icon: <Volume2 size={13} /> },
+  { key: "about", label: "About & Updates", icon: <Info size={13} /> },
 ];
 
 export function SettingsModal({
@@ -42,6 +63,9 @@ export function SettingsModal({
   onSave,
   onToggleAutostart,
   onLinkBrowser,
+  onOpenSupport,
+  onExportUrls,
+  onNotify,
   onClose,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTab>("general");
@@ -74,7 +98,10 @@ export function SettingsModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal modal-xl" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h3>DM-Core Configuration</h3>
+          <div className="modal-title-group">
+            <Sliders size={17} className="accent-icon" />
+            <h3>Download Manager Options</h3>
+          </div>
           <button type="button" className="btn icon-only" onClick={onClose}>
             <X size={16} />
           </button>
@@ -88,7 +115,8 @@ export function SettingsModal({
               className={`settings-tab ${tab === t.key ? "active" : ""}`}
               onClick={() => setTab(t.key)}
             >
-              {t.label}
+              {t.icon}
+              <span>{t.label}</span>
             </button>
           ))}
         </div>
@@ -97,13 +125,13 @@ export function SettingsModal({
           {tab === "general" && (
             <>
               <div className="setup-row">
-                <span>Engine (dm-core) &amp; Extractor (:17890)</span>
+                <span>Engine (dm-core) &amp; Media Extractor (:17890)</span>
                 <div style={{ display: "flex", gap: 6 }}>
                   <span className={`pill ${daemonOnline ? "pill-completed" : "pill-failed"}`}>
-                    CORE: {daemonOnline ? "ON" : "OFF"}
+                    CORE: {daemonOnline ? "ONLINE" : "OFFLINE"}
                   </span>
                   <span className={`pill ${extractorOnline ? "pill-completed" : "pill-failed"}`}>
-                    EXTRACTOR: {extractorOnline ? "ON" : "OFF"}
+                    EXTRACTOR: {extractorOnline ? "ONLINE" : "OFFLINE"}
                   </span>
                 </div>
               </div>
@@ -114,7 +142,7 @@ export function SettingsModal({
                   checked={autostart}
                   onChange={(e) => onToggleAutostart(e.target.checked)}
                 />
-                <span>Launch DM-Core on startup</span>
+                <span>Launch Download Manager automatically on system startup</span>
               </label>
 
               <label className="setup-check">
@@ -123,12 +151,12 @@ export function SettingsModal({
                   checked={draft.autoClipboard}
                   onChange={(e) => setDraft({ ...draft, autoClipboard: e.target.checked })}
                 />
-                <span>Automatically start downloading URLs placed to clipboard</span>
+                <span>Monitor clipboard for downloadable URLs</span>
               </label>
 
               <div className="settings-group">
                 <div className="settings-group-title">Capture downloads from browsers:</div>
-                <div className="browser-list">
+                <div className="browser-grid">
                   {Object.entries(draft.browsers).map(([name, enabled]) => (
                     <label key={name} className="setup-check">
                       <input
@@ -149,10 +177,10 @@ export function SettingsModal({
 
               <div className="modal-row" style={{ alignItems: "flex-end" }}>
                 <label style={{ flex: 1 }}>
-                  Chrome / Brave / Edge Extension ID
+                  Browser Extension ID (Chrome / Brave / Edge / Vivaldi)
                   <input
                     type="text"
-                    placeholder="Paste 32-char ID from chrome://extensions"
+                    placeholder="Paste 32-char ID from browser://extensions"
                     value={extId}
                     onChange={(e) => setExtId(e.target.value)}
                   />
@@ -162,7 +190,7 @@ export function SettingsModal({
                   className="btn primary"
                   onClick={() => onLinkBrowser(extId)}
                 >
-                  Link Bridge
+                  <Link2 size={14} /> Link Bridge
                 </button>
               </div>
             </>
@@ -171,7 +199,7 @@ export function SettingsModal({
           {tab === "file_types" && (
             <>
               <label>
-                Automatically start downloading the following file types:
+                Automatically capture the following file extensions:
                 <textarea
                   rows={4}
                   value={draft.fileTypes}
@@ -179,7 +207,7 @@ export function SettingsModal({
                 />
               </label>
               <label>
-                Don't start downloading automatically from these sites (space-separated):
+                Exclude automatic capture on these domains (space-separated):
                 <textarea
                   rows={3}
                   placeholder="example.com intranet.local"
@@ -192,13 +220,28 @@ export function SettingsModal({
 
           {tab === "save_to" && (
             <>
-              <div className="settings-group-title">Default download folder per category:</div>
+              <label>
+                Default Download Directory (leave blank for OS Downloads folder)
+                <input
+                  type="text"
+                  placeholder="e.g. C:\Users\You\Downloads or ~/Downloads"
+                  value={draft.defaultDownloadDir}
+                  onChange={(e) => setDraft({ ...draft, defaultDownloadDir: e.target.value })}
+                />
+              </label>
+
+              <div className="settings-group-title" style={{ marginTop: 4 }}>
+                Per-category download folders:
+              </div>
               {Object.entries(draft.categoryPaths).map(([cat, path]) => (
                 <div key={cat} className="setup-row" style={{ gap: 10 }}>
-                  <span style={{ width: 100, fontWeight: 600 }}>{cat}</span>
+                  <span style={{ width: 100, fontWeight: 600, textTransform: "capitalize" }}>
+                    {cat}
+                  </span>
                   <input
                     style={{ flex: 1 }}
                     type="text"
+                    placeholder="Use default folder"
                     value={path}
                     onChange={(e) =>
                       setDraft({
@@ -210,7 +253,7 @@ export function SettingsModal({
                 </div>
               ))}
               <div className="inspector-sub">
-                Temporary .part directory: ~/.local/share/idm-core/tmp/
+                Temporary partial files are stored inside your local application data folder (idm-core/tmp).
               </div>
             </>
           )}
@@ -223,7 +266,7 @@ export function SettingsModal({
                   checked={draft.showConfirmDialog}
                   onChange={(e) => setDraft({ ...draft, showConfirmDialog: e.target.checked })}
                 />
-                <span>Show "Download File Info" confirmation dialog before starting</span>
+                <span>Show "New Download" confirmation dialog before starting</span>
               </label>
               <label>
                 When a file with the same name already exists:
@@ -241,6 +284,13 @@ export function SettingsModal({
                   <option value="skip">Skip download</option>
                 </select>
               </label>
+
+              <div className="setup-row" style={{ marginTop: 6 }}>
+                <span>Export all tracked download URLs to a text file</span>
+                <button type="button" className="btn small" onClick={onExportUrls}>
+                  <Download size={12} /> Export URLs
+                </button>
+              </div>
             </>
           )}
 
@@ -257,7 +307,10 @@ export function SettingsModal({
                     onChange={(e) =>
                       setDraft({
                         ...draft,
-                        defaultConnections: Math.min(16, Math.max(1, parseInt(e.target.value || "8", 10))),
+                        defaultConnections: Math.min(
+                          16,
+                          Math.max(1, parseInt(e.target.value || "8", 10))
+                        ),
                       })
                     }
                   />
@@ -283,7 +336,7 @@ export function SettingsModal({
                   checked={draft.forceIpv4}
                   onChange={(e) => setDraft({ ...draft, forceIpv4: e.target.checked })}
                 />
-                <span>Force IPv4 (-4) for faster YouTube &amp; CDN resolution</span>
+                <span>Force IPv4 (-4) for faster CDN and YouTube resolution</span>
               </label>
             </>
           )}
@@ -429,6 +482,47 @@ export function SettingsModal({
               </label>
             </>
           )}
+
+          {tab === "about" && (
+            <>
+              <div className="setup-row">
+                <div>
+                  <strong>Download Manager v3.1.0</strong>
+                  <div className="inspector-sub">
+                    Licensed under MIT License · Powered by Rust, Tauri v2, React &amp; yt-dlp
+                  </div>
+                </div>
+                <UpdateBanner
+                  owner={settings.updateOwner}
+                  repo={settings.updateRepo}
+                  onNotify={onNotify}
+                />
+              </div>
+
+              <div className="setup-row">
+                <div>
+                  <strong>GitHub Repository</strong>
+                  <div className="inspector-sub">
+                    github.com/{settings.updateOwner}/{settings.updateRepo}
+                  </div>
+                </div>
+              </div>
+
+              <div className="setup-row">
+                <div>
+                  <strong>Support Page</strong>
+                  <div className="inspector-sub">{settings.coffeeUrl}</div>
+                </div>
+              </div>
+
+              <div className="setup-row">
+                <span>Enjoying Download Manager? Support ongoing development!</span>
+                <button type="button" className="btn coffee-btn small" onClick={onOpenSupport}>
+                  <Coffee size={13} /> Buy Developer a Coffee
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="modal-actions">
@@ -436,7 +530,7 @@ export function SettingsModal({
             Cancel
           </button>
           <button type="button" className="btn primary" onClick={handleSaveAll}>
-            OK
+            Save Changes
           </button>
         </div>
       </div>

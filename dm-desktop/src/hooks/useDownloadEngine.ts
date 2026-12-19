@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -13,6 +13,9 @@ import type {
   TaskProgress,
   TaskSummary,
 } from "../types/download";
+import { playNotificationSound } from "../utils/sound";
+
+const MAX_SPEED_SAMPLES = 40;
 
 export function useDownloadEngine(
   settings: AppSettings,
@@ -22,10 +25,16 @@ export function useDownloadEngine(
 ) {
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [liveMap, setLiveMap] = useState<Record<number, TaskProgress>>({});
+  const [speedHistoryMap, setSpeedHistoryMap] = useState<Record<number, number[]>>({});
   const [daemonOnline, setDaemonOnline] = useState<boolean>(false);
   const [extractorOnline, setExtractorOnline] = useState<boolean>(false);
   const [queueState, setQueueState] = useState<QueueState | null>(null);
   const [autostart, setAutostart] = useState<boolean>(false);
+
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const lastStatusRef = useRef<Record<number, string>>({});
 
   const refreshList = useCallback(async () => {
     const [listRes, healthRes, queueRes] = await Promise.allSettled([
@@ -70,6 +79,24 @@ export function useDownloadEngine(
       setDaemonOnline(true);
       setLiveMap((prev) => ({ ...prev, [p.download_id]: p }));
 
+      if (p.status === "DOWNLOADING") {
+        setSpeedHistoryMap((prev) => {
+          const cur = prev[p.download_id] || [];
+          const next = [...cur, p.speed_bps].slice(-MAX_SPEED_SAMPLES);
+          return { ...prev, [p.download_id]: next };
+        });
+      }
+
+      const prevSt = lastStatusRef.current[p.download_id];
+      if (prevSt && prevSt !== p.status) {
+        if (p.status === "COMPLETED" && settingsRef.current.soundOnComplete) {
+          playNotificationSound("complete");
+        } else if (p.status === "FAILED" && settingsRef.current.soundOnFail) {
+          playNotificationSound("fail");
+        }
+      }
+      lastStatusRef.current[p.download_id] = p.status;
+
       if (p.status !== "DOWNLOADING") {
         refreshList();
       } else {
@@ -110,18 +137,18 @@ export function useDownloadEngine(
     }) => {
       const targetName = payload.filename || payload.url;
       const resolvedOutput = resolveCategoryOutputDir(targetName, settings, payload.output);
-      const proxyUrl = normalizeProxyUrl(settings.proxyUrl);
+      const proxyUrl = normalizeProxyUrl(settings.proxyUrl, settings);
 
       try {
         await invoke("add_download", {
           url: payload.url,
-          output: resolvedOutput,
+          output: resolvedOutput ?? null,
           filename: payload.filename,
           connections: payload.connections,
           limitKbps: payload.limitKbps,
           proxyUrl,
         });
-        showToast("Download started in dm-core");
+        showToast("Download started");
         refreshList();
       } catch (err) {
         showToast(String(err), true);
@@ -133,7 +160,7 @@ export function useDownloadEngine(
 
   const downloadLater = useCallback(
     async (url: string) => {
-      const proxyUrl = normalizeProxyUrl(settings.proxyUrl);
+      const proxyUrl = normalizeProxyUrl(settings.proxyUrl, settings);
       try {
         await invoke("add_batch", {
           patternOrUrls: url,
@@ -148,12 +175,12 @@ export function useDownloadEngine(
         throw err;
       }
     },
-    [refreshList, settings.defaultConnections, settings.proxyUrl, showToast]
+    [refreshList, settings, showToast]
   );
 
   const addBatch = useCallback(
     async (patternOrUrls: string, startImmediately: boolean) => {
-      const proxyUrl = normalizeProxyUrl(settings.proxyUrl);
+      const proxyUrl = normalizeProxyUrl(settings.proxyUrl, settings);
       const resp = await invoke<{ message?: string }>("add_batch", {
         patternOrUrls,
         connections: settings.defaultConnections,
@@ -163,7 +190,7 @@ export function useDownloadEngine(
       showToast(resp.message || "Batch queued");
       refreshList();
     },
-    [refreshList, settings.defaultConnections, settings.proxyUrl, showToast]
+    [refreshList, settings, showToast]
   );
 
   const saveQueueConfig = useCallback(
@@ -198,7 +225,7 @@ export function useDownloadEngine(
 
   const refreshUrl = useCallback(
     async (id: number, newUrl: string, referer: string | null) => {
-      const proxyUrl = normalizeProxyUrl(settings.proxyUrl);
+      const proxyUrl = normalizeProxyUrl(settings.proxyUrl, settings);
       const resp = await invoke<{ message?: string }>("refresh_download_url", {
         id,
         newUrl,
@@ -209,7 +236,7 @@ export function useDownloadEngine(
       showToast(resp.message || "Link refreshed & resuming");
       refreshList();
     },
-    [refreshList, settings.defaultConnections, settings.proxyUrl, showToast]
+    [refreshList, settings, showToast]
   );
 
   const scanSite = useCallback(
@@ -220,7 +247,7 @@ export function useDownloadEngine(
       extensions: string[];
       maxPages: number;
     }) => {
-      const proxyUrl = normalizeProxyUrl(settings.proxyUrl);
+      const proxyUrl = normalizeProxyUrl(settings.proxyUrl, settings);
       const res = await invoke<{ files: GrabbedFile[]; pages_scanned: number }>(
         "site_grab",
         { ...params, proxyUrl }
@@ -230,12 +257,12 @@ export function useDownloadEngine(
         pagesScanned: res.pages_scanned || 0,
       };
     },
-    [settings.proxyUrl]
+    [settings]
   );
 
   const queueGrabbedUrls = useCallback(
     async (urls: string[]) => {
-      const proxyUrl = normalizeProxyUrl(settings.proxyUrl);
+      const proxyUrl = normalizeProxyUrl(settings.proxyUrl, settings);
       const resp = await invoke<{ message?: string }>("add_batch", {
         patternOrUrls: urls.join("\n"),
         connections: settings.defaultConnections,
@@ -245,7 +272,7 @@ export function useDownloadEngine(
       showToast(resp.message || `Queued ${urls.length} files`);
       refreshList();
     },
-    [refreshList, settings.defaultConnections, settings.proxyUrl, showToast]
+    [refreshList, settings, showToast]
   );
 
   const pauseTask = useCallback(
@@ -281,7 +308,7 @@ export function useDownloadEngine(
 
   const resumeTask = useCallback(
     async (id: number) => {
-      const proxyUrl = normalizeProxyUrl(settings.proxyUrl);
+      const proxyUrl = normalizeProxyUrl(settings.proxyUrl, settings);
       try {
         await invoke("resume_download", {
           id,
@@ -295,7 +322,7 @@ export function useDownloadEngine(
         showToast(String(err), true);
       }
     },
-    [refreshList, settings.defaultConnections, settings.proxyUrl, showToast]
+    [refreshList, settings, showToast]
   );
 
   const removeTask = useCallback(
@@ -318,6 +345,22 @@ export function useDownloadEngine(
       try {
         await invoke("set_speed_limit", { id: null, limitKbps: kbps });
         showToast(kbps === 0 ? "Global speed unlimited" : `Global cap: ${kbps} KB/s`);
+      } catch (err) {
+        showToast(String(err), true);
+      }
+    },
+    [showToast]
+  );
+
+  const setTaskLimit = useCallback(
+    async (id: number, limitKbps: number) => {
+      try {
+        await invoke("set_speed_limit", { id, limitKbps });
+        showToast(
+          limitKbps === 0
+            ? `Task #${id} speed unlimited`
+            : `Task #${id} capped at ${limitKbps} KB/s`
+        );
       } catch (err) {
         showToast(String(err), true);
       }
@@ -375,6 +418,7 @@ export function useDownloadEngine(
   return {
     tasks,
     liveMap,
+    speedHistoryMap,
     daemonOnline,
     extractorOnline,
     queueState,
@@ -394,6 +438,7 @@ export function useDownloadEngine(
     resumeTask,
     removeTask,
     applyGlobalLimit,
+    setTaskLimit,
     openPath,
     openExternalUrl,
     linkBrowser,

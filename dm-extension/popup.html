@@ -2,60 +2,95 @@
 <html>
 <head>
   <meta charset="utf-8" />
+  <title>Download Manager</title>
   <style>
+    * { box-sizing: border-box; }
     body {
-      width: 320px; margin: 0; padding: 14px; background: #14171f; color: #f1f5f9;
-      font-family: system-ui, -apple-system, sans-serif; font-size: 13px;
+      width: 340px; margin: 0; padding: 14px; background: #0b0f17; color: #e6edf7;
+      font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif; font-size: 13px;
     }
-    h3 { margin: 0 0 10px; font-size: 14px; color: #60a5fa; }
-    .row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-    .input-row { display: flex; gap: 6px; margin-bottom: 10px; }
+    .header {
+      display: flex; align-items: center; gap: 10px; margin-bottom: 14px;
+      padding-bottom: 10px; border-bottom: 1px solid #243146;
+    }
+    .logo {
+      width: 28px; height: 28px; border-radius: 7px;
+      background: linear-gradient(135deg, #3b82f6, #6366f1);
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    h3 { margin: 0; font-size: 14px; font-weight: 700; color: #e6edf7; }
+    .sub { font-size: 10.5px; color: #8fa1ba; }
+    .card {
+      background: #111824; border: 1px solid #243146; border-radius: 8px;
+      padding: 10px 12px; margin-bottom: 12px;
+    }
+    .row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 0;
+    }
+    .row:not(:last-child) { border-bottom: 1px solid rgba(36, 49, 70, 0.5); }
+    label { font-size: 12px; color: #cbd5e1; cursor: pointer; }
+    .input-row { display: flex; gap: 6px; margin: 8px 0 10px; }
     input[type="text"], input[type="number"] {
-      flex: 1; background: #1e2430; color: #fff; border: 1px solid #334155;
-      border-radius: 6px; padding: 6px 8px; font-size: 12px;
+      flex: 1; background: #0b0f17; color: #e6edf7; border: 1px solid #243146;
+      border-radius: 6px; padding: 6px 8px; font-size: 12px; outline: none;
     }
+    input[type="text"]:focus, input[type="number"]:focus { border-color: #3b82f6; }
     button {
-      background: #2563eb; color: #fff; border: none; border-radius: 6px;
-      padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+      background: linear-gradient(135deg, #3b82f6, #2563eb); color: #fff; border: none;
+      border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
     }
-    button:hover { background: #1d4ed8; }
-    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    button:hover { filter: brightness(1.08); }
+    .section-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #8fa1ba; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
     .chip {
       display: inline-flex; align-items: center; gap: 5px;
-      background: #1e293b; border: 1px solid #3b82f6; color: #e2e8f0;
-      border-radius: 14px; padding: 3px 9px; font-size: 11px;
+      background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.4);
+      color: #93c5fd; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 500;
     }
     .chip span { cursor: pointer; color: #f87171; font-weight: bold; }
-    .hint { font-size: 11px; color: #94a3b8; line-height: 1.4; }
-    .divider { border-top: 1px solid #262f40; margin: 10px 0; }
+    .hint { font-size: 11px; color: #8fa1ba; line-height: 1.45; }
   </style>
 </head>
 <body>
-  <h3>DM-Core Catcher Settings</h3>
-
-  <div class="row">
-    <label for="toggle-overlay">Floating buttons on videos/files</label>
-    <input type="checkbox" id="toggle-overlay" />
-  </div>
-  <div class="row">
-    <label for="toggle-intercept">Intercept browser file downloads</label>
-    <input type="checkbox" id="toggle-intercept" />
-  </div>
-  <div class="row">
-    <label for="min-img">Min image size (px)</label>
-    <input type="number" id="min-img" min="32" max="2000" style="max-width:80px;" />
+  <div class="header">
+    <div class="logo" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 17V3"/><path d="m6 11 6 6 6-6"/><path d="M19 21H5"/>
+      </svg>
+    </div>
+    <div>
+      <h3>Download Manager</h3>
+      <div class="sub">Browser Media &amp; File Catcher</div>
+    </div>
   </div>
 
-  <div class="divider"></div>
-  <div style="margin-bottom:6px;font-weight:600;">Tracked Extensions</div>
-  <div class="input-row">
-    <input type="text" id="ext-input" placeholder="e.g. jpg, png, mp3, pdf, zip" />
-    <button id="add-btn">Add</button>
+  <div class="card">
+    <div class="row">
+      <label for="toggle-overlay">Floating download buttons</label>
+      <input type="checkbox" id="toggle-overlay" />
+    </div>
+    <div class="row">
+      <label for="toggle-intercept">Intercept browser downloads</label>
+      <input type="checkbox" id="toggle-intercept" />
+    </div>
+    <div class="row">
+      <label for="min-img">Min image size (px)</label>
+      <input type="number" id="min-img" min="32" max="2000" style="max-width:78px;" />
+    </div>
   </div>
-  <div class="chips" id="chips"></div>
-  <div class="hint">
-    Add image extensions (<b>jpg, png, webp</b>) to show a hover download button over matching images,
-    or audio/archive types (<b>mp3, mp4, zip, pdf</b>) to catch and accelerate them automatically.
+
+  <div class="card">
+    <div class="section-title">Tracked Extensions</div>
+    <div class="input-row">
+      <input type="text" id="ext-input" placeholder="e.g. jpg, png, mp3, pdf, zip" />
+      <button id="add-btn">Add</button>
+    </div>
+    <div class="chips" id="chips"></div>
+    <div class="hint">
+      Add image extensions (<b>jpg, png, webp</b>) for hover buttons, or media/archive types
+      (<b>mp3, mp4, zip, pdf</b>) to accelerate them with Download Manager.
+    </div>
   </div>
   <script src="popup.js"></script>
 </body>

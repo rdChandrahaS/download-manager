@@ -2,6 +2,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+
+for cmd in rustc cargo uv; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "[ERROR] Required tool '$cmd' not found in PATH." >&2
+    exit 1
+  fi
+done
+
 TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
 BIN_DIR="$ROOT/dm-desktop/src-tauri/binaries"
 
@@ -19,6 +27,7 @@ cp "$ROOT/dm-core/target/release/dm-bridge" "$BIN_DIR/dm-bridge-$TRIPLE"
 echo "==> 2/3 Building standalone dm-extractor microservice (PyInstaller + yt-dlp)..."
 (
   cd "$ROOT/dm-extractor"
+  uv sync
   uv run pyinstaller \
     --onefile \
     --clean \

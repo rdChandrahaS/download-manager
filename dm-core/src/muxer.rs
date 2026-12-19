@@ -14,14 +14,17 @@ struct ExtractorResponse {
 }
 
 /// Calls the decoupled dm-extractor microservice first; falls back to direct yt-dlp if offline.
-pub async fn resolve_media(url: &str) -> Result<(String, Vec<ResolvedFormat>)> {
+pub async fn resolve_media(
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Result<(String, Vec<ResolvedFormat>)> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(35))
         .build()?;
 
     match client
         .post("http://127.0.0.1:17890/resolve")
-        .json(&json!({ "url": url }))
+        .json(&json!({ "url": url, "proxy": proxy_url }))
         .send()
         .await
     {
@@ -41,7 +44,7 @@ pub async fn resolve_media(url: &str) -> Result<(String, Vec<ResolvedFormat>)> {
         }
     }
 
-    resolve_with_ytdlp_fallback(url).await
+    resolve_with_ytdlp_fallback(url, proxy_url).await
 }
 
 /// Losslessly muxes separated video and audio tracks into MP4 or MKV (zero re-encoding).
@@ -136,10 +139,18 @@ pub async fn download_hls(
     Ok(())
 }
 
-async fn resolve_with_ytdlp_fallback(url: &str) -> Result<(String, Vec<ResolvedFormat>)> {
+async fn resolve_with_ytdlp_fallback(
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Result<(String, Vec<ResolvedFormat>)> {
     let ytdlp_bin = find_ytdlp_binary();
-    let output = Command::new(&ytdlp_bin)
-        .args(["-4", "--no-playlist", "--no-warnings", "--skip-download", "-J", url])
+    let mut cmd = Command::new(&ytdlp_bin);
+    cmd.args(["-4", "--no-playlist", "--no-warnings", "--skip-download", "-J"]);
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--proxy", proxy]);
+    }
+    let output = cmd
+        .arg(url)
         .output()
         .await
         .with_context(|| format!("Failed to run {}", ytdlp_bin.display()))?;
