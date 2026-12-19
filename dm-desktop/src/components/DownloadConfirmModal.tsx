@@ -1,5 +1,13 @@
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import type { StartPlaylistJob } from "../hooks/usePlaylistPackages";
+import {
+  defaultMediaService,
+  isHttpUrl,
+  looksLikePlaylistUrl,
+  type IMediaService,
+  type PlaylistResponse,
+  type ResolvedFormatItem,
+} from "../services/mediaService";
 import {
   CalendarClock,
   CheckSquare,
@@ -19,6 +27,7 @@ import { formatBytes } from "../utils/format";
 interface DownloadConfirmModalProps {
   settings: AppSettings;
   initialUrl?: string;
+  mediaService?: IMediaService;
   onUpdateCategoryPath: (category: string, folder: string) => void;
   onStartNow: (payload: {
     url: string;
@@ -27,36 +36,9 @@ interface DownloadConfirmModalProps {
     connections: number;
     limitKbps: number;
   }) => Promise<void>;
+  onStartPlaylist?: (job: StartPlaylistJob) => void;
   onDownloadLater: (url: string) => Promise<void>;
   onClose: () => void;
-}
-
-interface PlaylistEntry {
-  id: string;
-  title: string;
-  url: string;
-  duration?: number | null;
-}
-
-interface PlaylistResponse {
-  title: string;
-  count: number;
-  entries: PlaylistEntry[];
-}
-
-interface ResolvedFormatItem {
-  id: string;
-  kind: string;
-  resolution: string;
-  audioQuality: string;
-  codec: string;
-  height: number;
-  sizeBytes: number;
-  videoUrl: string;
-  audioUrl?: string | null;
-  ext: string;
-  title: string;
-  headers: Record<string, string>;
 }
 
 const CATEGORIES: { key: string; label: string }[] = [
@@ -80,38 +62,6 @@ const RESOLUTION_CAPS = [
   { value: -1, label: "Audio Only" },
 ];
 
-function isPlaylistUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw.trim());
-    const host = u.hostname.toLowerCase();
-    if (host.includes("youtube.com") || host.includes("youtu.be")) {
-      return u.pathname.includes("/playlist") || u.searchParams.has("list");
-    }
-    return u.pathname.toLowerCase().includes("/playlist");
-  } catch {
-    return false;
-  }
-}
-
-function isMediaSiteUrl(raw: string): boolean {
-  try {
-    const host = new URL(raw.trim()).hostname.toLowerCase();
-    return (
-      host.includes("youtube.com") ||
-      host.includes("youtu.be") ||
-      host.includes("instagram.com") ||
-      host.includes("vimeo.com") ||
-      host.includes("tiktok.com") ||
-      host.includes("x.com") ||
-      host.includes("twitter.com") ||
-      host.includes("dailymotion.com") ||
-      host.includes("twitch.tv")
-    );
-  } catch {
-    return false;
-  }
-}
-
 function sanitizeFilename(title: string, suffix: string, ext: string): string {
   const clean = (title || "download")
     .replace(/[^\w\s\u0900-\u097f\u4e00-\u9fff.-]/g, "_")
@@ -123,7 +73,6 @@ function sanitizeFilename(title: string, suffix: string, ext: string): string {
 }
 
 function guessCategoryFromUrl(url: string): string {
-  if (isMediaSiteUrl(url)) return "video";
   const ext = getExtension(url);
   if (["mp4", "mkv", "webm", "flv", "avi", "mov"].includes(ext)) return "video";
   if (["mp3", "m4a", "flac", "wav", "ogg", "aac", "opus"].includes(ext)) return "audio";
@@ -154,8 +103,10 @@ function resolveFolderForCategory(catKey: string, settings: AppSettings): string
 export function DownloadConfirmModal({
   settings,
   initialUrl = "",
+  mediaService = defaultMediaService,
   onUpdateCategoryPath,
   onStartNow,
+  onStartPlaylist,
   onDownloadLater,
   onClose,
 }: DownloadConfirmModalProps) {
@@ -184,8 +135,7 @@ export function DownloadConfirmModal({
   const [mediaError, setMediaError] = useState<string | null>(null);
 
   const proxyUrl = normalizeProxyUrl(settings.proxyUrl, settings);
-  const urlLooksPlaylist = isPlaylistUrl(url);
-  const urlLooksMedia = isMediaSiteUrl(url);
+  const urlIsHttp = isHttpUrl(url);
 
   useEffect(() => {
     const trimmed = url.trim();
@@ -202,11 +152,11 @@ export function DownloadConfirmModal({
     setCategory(guessedCat);
     setFolder(resolveFolderForCategory(guessedCat, settings));
 
-    if (!isPlaylistUrl(trimmed)) {
+    if (!looksLikePlaylistUrl(trimmed)) {
       setPlaylist(null);
       setPlaylistError(null);
       const guessedName = guessFilenameFromUrl(trimmed);
-      if (guessedName && !isMediaSiteUrl(trimmed)) setFilename(guessedName);
+      if (guessedName) setFilename(guessedName);
     } else {
       // Auto-fetch playlist metadata when a playlist URL is pasted
       let cancelled = false;
@@ -215,10 +165,7 @@ export function DownloadConfirmModal({
       setMediaFormats([]);
       setSelectedFormatId("");
 
-      invoke<PlaylistResponse>("resolve_playlist", {
-        url: trimmed,
-        proxyUrl,
-      })
+      mediaService.resolvePlaylist(trimmed, proxyUrl)
         .then((res) => {
           if (cancelled) return;
           setPlaylist(res);
@@ -236,7 +183,7 @@ export function DownloadConfirmModal({
         cancelled = true;
       };
     }
-  }, [url, settings, proxyUrl]);
+  }, [url, settings, proxyUrl, mediaService]);
 
   function handleCategoryChange(nextCat: string) {
     setCategory(nextCat);
@@ -248,10 +195,7 @@ export function DownloadConfirmModal({
     setMediaLoading(true);
     setMediaError(null);
     try {
-      const res = await invoke<{ title: string; items: ResolvedFormatItem[] }>("resolve_media", {
-        url: url.trim(),
-        proxyUrl,
-      });
+      const res = await mediaService.resolveMedia(url.trim(), proxyUrl);
       const items = res.items || [];
       setMediaFormats(items);
       if (items.length > 0) {
@@ -288,33 +232,16 @@ export function DownloadConfirmModal({
   async function enqueueResolvedFormat(fmt: ResolvedFormatItem, refererUrl: string, customName?: string) {
     const outName =
       customName?.trim() || sanitizeFilename(fmt.title, fmt.resolution, fmt.ext);
-    if (fmt.kind === "muxed" && fmt.audioUrl) {
-      await invoke("add_muxed_download", {
-        videoUrl: fmt.videoUrl,
-        audioUrl: fmt.audioUrl,
-        filename: outName,
-        connections,
-        headers: fmt.headers || {},
-        referer: refererUrl,
-        proxyUrl,
-      });
-    } else if (fmt.kind === "hls") {
-      await invoke("add_hls_download", {
-        url: fmt.videoUrl,
-        filename: outName,
-        headers: fmt.headers || {},
-        referer: refererUrl,
-        proxyUrl,
-      });
-    } else {
-      await onStartNow({
-        url: fmt.videoUrl,
-        output: folder.trim() || null,
-        filename: outName,
-        connections,
-        limitKbps: settings.defaultSpeedLimit,
-      });
-    }
+    await mediaService.enqueueResolvedFormat({
+      format: fmt,
+      refererUrl,
+      filename: outName,
+      folder: folder.trim() || null,
+      connections,
+      limitKbps: settings.defaultSpeedLimit,
+      proxyUrl,
+      onDirectStart: onStartNow,
+    });
   }
 
   const categoryLabel =
@@ -330,40 +257,24 @@ export function DownloadConfirmModal({
         onUpdateCategoryPath(category, trimmedFolder);
       }
 
-      // 1. Playlist download with smart quality ceiling fallback
+      // 1. Hand off playlist download to non-blocking background package queue & close modal immediately
       if (playlist && selectedIds.size > 0) {
         const chosen = playlist.entries.filter((entry) => selectedIds.has(entry.id));
-        const audioOnly = maxHeight === -1;
-        const effectiveMaxHeight = audioOnly ? 0 : maxHeight;
-        let queued = 0;
-        let lastErr = "";
-
-        for (let i = 0; i < chosen.length; i++) {
-          const entry = chosen[i];
-          setQueueProgress(`Resolving & queuing ${i + 1} / ${chosen.length}: ${entry.title.slice(0, 42)}...`);
-          try {
-            const fmt = await invoke<ResolvedFormatItem>("select_media_format", {
-              url: entry.url,
-              maxHeight: effectiveMaxHeight,
-              preferredCodec,
-              audioPref,
-              audioOnly,
-              proxyUrl,
-            });
-            await enqueueResolvedFormat(fmt, entry.url);
-            queued++;
-          } catch (err) {
-            lastErr = String(err);
-            console.warn(`Skipped playlist item ${entry.title}:`, err);
-          }
-        }
-        if (queued === 0) {
-          setPlaylistError(lastErr || "Could not queue any videos from this playlist.");
+        if (onStartPlaylist) {
+          onStartPlaylist({
+            title: playlist.title,
+            entries: chosen,
+            maxHeight,
+            preferredCodec,
+            audioPref,
+            folder: trimmedFolder || null,
+            connections,
+            limitKbps: settings.defaultSpeedLimit,
+            proxyUrl,
+          });
+          onClose();
           return;
         }
-        setQueueProgress(`Queued ${queued} of ${chosen.length} videos.`);
-        onClose();
-        return;
       }
 
       // 2. Single video with chosen quality from Detect Qualities
@@ -432,7 +343,7 @@ export function DownloadConfirmModal({
               <span className="label-inline">
                 <Link size={12} /> Download URL (File, Video, or Playlist)
               </span>
-              <div className="modal-row" style={{ gap: 6 }}>
+              <div className="url-input-row">
                 <input
                   type="url"
                   required
@@ -442,7 +353,7 @@ export function DownloadConfirmModal({
                   onChange={(e) => setUrl(e.target.value)}
                   style={{ flex: 1 }}
                 />
-                {urlLooksPlaylist && (
+                {urlIsHttp && (
                   <button
                     type="button"
                     className="btn small"
@@ -451,7 +362,7 @@ export function DownloadConfirmModal({
                       if (!trimmed) return;
                       setPlaylistLoading(true);
                       setPlaylistError(null);
-                      invoke<PlaylistResponse>("resolve_playlist", { url: trimmed, proxyUrl })
+                      mediaService.resolvePlaylist(trimmed, proxyUrl)
                         .then((res) => {
                           setPlaylist(res);
                           setSelectedIds(new Set(res.entries.map((e) => e.id)));
@@ -465,7 +376,7 @@ export function DownloadConfirmModal({
                     {playlistLoading ? "Loading..." : "Load Playlist"}
                   </button>
                 )}
-                {urlLooksMedia && !urlLooksPlaylist && (
+                {urlIsHttp && !playlist && (
                   <button
                     type="button"
                     className="btn small"
@@ -518,7 +429,7 @@ export function DownloadConfirmModal({
               </button>
             </div>
 
-            <div className="modal-row" style={{ marginBottom: 6 }}>
+            <div className="modal-row-3" style={{ marginBottom: 8 }}>
               <label style={{ flex: 1 }}>
                 Max Resolution Cap
                 <select
@@ -557,11 +468,11 @@ export function DownloadConfirmModal({
               </label>
             </div>
 
-            <div className="inspector-sub" style={{ marginBottom: 8 }}>
+            <div className="inspector-sub" style={{ marginBottom: 8, whiteSpace: "normal", overflow: "visible" }}>
               Smart fallback: if a video is available higher than your cap (e.g. 4K), it downloads at your cap; if its max quality is lower (e.g. 640p), it automatically picks the highest available.
             </div>
 
-            <div className="grab-list" style={{ maxHeight: 190, overflowY: "auto" }}>
+            <div className="grab-list" style={{ maxHeight: 155, overflowY: "auto" }}>
               {playlist.entries.map((entry, idx) => (
                 <label key={entry.id} className="setup-check" style={{ padding: "4px 6px" }}>
                   <input

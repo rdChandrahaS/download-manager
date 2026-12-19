@@ -93,132 +93,118 @@ function addSniffedAudio(tabId, audioTrack) {
   });
 }
 
-function extractYouTubeVideoId(rawUrl) {
+// Pluggable MediaResolver interface implementations (tried in priority order)
+const MEDIA_RESOLVERS = [
+  {
+    name: "native-daemon",
+    async resolve(pageUrl, headers, proxy) {
+      const resp = await sendToDaemon({
+        method: "resolve_media",
+        url: pageUrl,
+        proxy_url: proxy,
+        headers,
+      });
+      return resp?.type === "resolved_media" && Array.isArray(resp.items) && resp.items.length > 0
+        ? resp.items
+        : null;
+    },
+  },
+  {
+    name: "http-extractor",
+    async resolve(pageUrl, headers, proxy) {
+      const r = await fetch("http://127.0.0.1:17890/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: pageUrl, proxy, headers }),
+      });
+      if (!r.ok) return null;
+      const data = await r.json();
+      return Array.isArray(data?.items) && data.items.length > 0 ? data.items : null;
+    },
+  },
+];
+
+// Pluggable SPA route matchers for auto-resolving dynamic media pages on navigation
+const SPA_SITE_MATCHERS = [
+  {
+    name: "youtube",
+    matchKey(u) {
+      if (!u.hostname.includes("youtube.com")) return null;
+      if (u.pathname === "/watch") return u.searchParams.get("v") ? `yt:${u.searchParams.get("v")}` : null;
+      const m = u.pathname.match(/^\/shorts\/([a-zA-Z0-9_-]+)/);
+      return m ? `yt:${m[1]}` : null;
+    },
+  },
+  {
+    name: "instagram",
+    matchKey(u) {
+      if (!u.hostname.includes("instagram.com")) return null;
+      const m = u.pathname.match(/^\/(?:reel|reels|p|tv)\/([a-zA-Z0-9_-]+)/);
+      return m ? `ig:${m[1]}` : null;
+    },
+  },
+];
+
+function matchSpaMediaKey(rawUrl) {
   try {
     const u = new URL(rawUrl);
-    if (!u.hostname.includes("youtube.com")) return null;
-    if (u.pathname === "/watch") return u.searchParams.get("v");
-    const m = u.pathname.match(/^\/shorts\/([a-zA-Z0-9_-]+)/);
-    return m ? m[1] : null;
+    for (const matcher of SPA_SITE_MATCHERS) {
+      const key = matcher.matchKey(u);
+      if (key) return key;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-async function resolveViaDaemonOrExtractor(pageUrl, headers = {}) {
+async function resolveWithProviders(pageUrl, headers = {}) {
   const proxy = getActiveProxyUrl();
-  try {
-    const resp = await sendToDaemon({
-      method: "resolve_media",
-      url: pageUrl,
-      proxy_url: proxy,
-      headers,
-    });
-    if (resp?.type === "resolved_media" && Array.isArray(resp.items) && resp.items.length > 0) {
-      return resp.items;
-    }
-  } catch {}
-
-  // Direct fallback to local dm-extractor HTTP service (works even if native messaging host isn't registered)
-  try {
-    const r = await fetch("http://127.0.0.1:17890/resolve", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: pageUrl, proxy, headers }),
-    });
-    if (r.ok) {
-      const data = await r.json();
-      if (Array.isArray(data?.items) && data.items.length > 0) {
-        return data.items;
-      }
-    }
-  } catch {}
-
+  for (const resolver of MEDIA_RESOLVERS) {
+    try {
+      const items = await resolver.resolve(pageUrl, headers, proxy);
+      if (items && items.length > 0) return items;
+    } catch {}
+  }
   return null;
 }
 
-async function maybeResolveYouTube(tabId, pageUrl) {
-  const vid = extractYouTubeVideoId(pageUrl);
-  if (!vid) return;
-
+async function resolveTabMedia(tabId, pageUrl, explicitKey = null) {
+  if (tabId < 0 || !pageUrl || !pageUrl.startsWith("http")) return;
   const st = getTab(tabId);
-  if (st.resolvedKey === vid) return;
-  st.resolvedKey = vid;
-  st.resolving = true;
-  st.items.clear();
-  st.audios = [];
-  st.ytFallback = [];
-
-  try {
-    const headers = { "User-Agent": navigator.userAgent, Referer: pageUrl };
-    const cookie = await buildCookieHeader(pageUrl);
-    if (cookie) headers["Cookie"] = cookie;
-
-    const items = await resolveViaDaemonOrExtractor(pageUrl, headers);
-    if (getTab(tabId).resolvedKey !== vid) return;
-    st.resolving = false;
-
-    if (items && items.length > 0) {
-      st.items.clear();
-      for (const item of items) {
-        st.items.set(item.id, item);
-      }
-      broadcastTab(tabId);
-    } else if (st.ytFallback && st.ytFallback.length > 0) {
-      // Desktop app / extractor offline: show page_hook fallback instead of empty popup
-      for (const item of st.ytFallback) {
-        st.items.set(item.id || item.videoUrl, item);
-      }
-      broadcastTab(tabId);
-      st.resolvedKey = null;
-    } else {
-      st.resolvedKey = null;
-    }
-  } catch {
-    st.resolving = false;
-    if (getTab(tabId).resolvedKey === vid) st.resolvedKey = null;
-  }
-}
-
-function extractInstagramMediaId(rawUrl) {
-  try {
-    const u = new URL(rawUrl);
-    if (!u.hostname.includes("instagram.com")) return null;
-    const m = u.pathname.match(/^\/(?:reel|reels|p|tv)\/([a-zA-Z0-9_-]+)/);
-    return m ? `ig:${m[1]}` : null;
-  } catch {
-    return null;
-  }
-}
-
-async function maybeResolveInstagram(tabId, pageUrl) {
-  const key = extractInstagramMediaId(pageUrl);
-  if (!key) return;
-
-  const st = getTab(tabId);
+  const key = explicitKey || `page:${pageUrl}`;
   if (st.resolvedKey === key) return;
+
   st.resolvedKey = key;
   st.resolving = true;
-  st.items.clear();
-  st.audios = [];
-  broadcastTab(tabId);
+  if (explicitKey) {
+    st.items.clear();
+    st.audios = [];
+    st.fallbackItems = [];
+  }
 
   try {
     const headers = { "User-Agent": navigator.userAgent, Referer: pageUrl };
     const cookie = await buildCookieHeader(pageUrl);
     if (cookie) headers["Cookie"] = cookie;
 
-    const items = await resolveViaDaemonOrExtractor(pageUrl, headers);
+    const items = await resolveWithProviders(pageUrl, headers);
     if (getTab(tabId).resolvedKey !== key) return;
     st.resolving = false;
 
     if (items && items.length > 0) {
-      st.items.clear();
-      st.audios = [];
-      for (const item of items) {
-        st.items.set(item.id, item);
+      if (explicitKey) {
+        st.items.clear();
+        st.audios = [];
       }
-      broadcastTab(tabId);
+      for (const item of items) {
+        addMedia(tabId, item);
+      }
+    } else if (st.fallbackItems && st.fallbackItems.length > 0) {
+      for (const item of st.fallbackItems) {
+        addMedia(tabId, item);
+      }
+      st.resolvedKey = null;
     } else {
       st.resolvedKey = null;
     }
@@ -233,22 +219,10 @@ async function maybeResolveGenericPage(tabId) {
   const st = getTab(tabId);
   if (st.resolvedKey || st.genericTried) return;
   st.genericTried = true;
-
   try {
     const tab = await chrome.tabs.get(tabId);
-    const pageUrl = tab?.url;
-    if (!pageUrl || !pageUrl.startsWith("http")) return;
-    if (extractYouTubeVideoId(pageUrl) || extractInstagramMediaId(pageUrl)) return;
-
-    const headers = { "User-Agent": navigator.userAgent, Referer: pageUrl };
-    const cookie = await buildCookieHeader(pageUrl);
-    if (cookie) headers["Cookie"] = cookie;
-
-    const items = await resolveViaDaemonOrExtractor(pageUrl, headers);
-    if (items && items.length > 0) {
-      for (const item of items) {
-        addMedia(tabId, item);
-      }
+    if (tab?.url && tab.url.startsWith("http")) {
+      await resolveTabMedia(tabId, tab.url, null);
     }
   } catch {}
 }
@@ -258,10 +232,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     tabState.delete(tabId);
   }
   const currentUrl = changeInfo.url || tab?.url;
-  if (currentUrl && extractYouTubeVideoId(currentUrl)) {
-    maybeResolveYouTube(tabId, currentUrl);
-  } else if (currentUrl && extractInstagramMediaId(currentUrl)) {
-    maybeResolveInstagram(tabId, currentUrl);
+  const spaKey = currentUrl ? matchSpaMediaKey(currentUrl) : null;
+  if (spaKey) {
+    resolveTabMedia(tabId, currentUrl, spaKey);
   }
 });
 chrome.tabs.onRemoved.addListener((tabId) => tabState.delete(tabId));
@@ -642,10 +615,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "DM_RESET_TAB" && tabId >= 0) {
     tabState.delete(tabId);
     const url = msg.url || sender.tab?.url;
-    if (url && extractYouTubeVideoId(url)) {
-      maybeResolveYouTube(tabId, url);
-    } else if (url && extractInstagramMediaId(url)) {
-      maybeResolveInstagram(tabId, url);
+    const spaKey = url ? matchSpaMediaKey(url) : null;
+    if (spaKey) {
+      resolveTabMedia(tabId, url, spaKey);
     }
     sendResponse({ ok: true });
     return false;
@@ -654,7 +626,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "DM_PAGE_MEDIA" && tabId >= 0) {
     const st = getTab(tabId);
     if (st.resolving && st.resolvedKey && !String(st.resolvedKey).startsWith("ig:")) {
-      st.ytFallback = Array.isArray(msg.items) ? msg.items : [];
+      st.fallbackItems = Array.isArray(msg.items) ? msg.items : [];
       sendResponse({ ok: true });
       return false;
     }
@@ -672,10 +644,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "DM_GET_MEDIA" && tabId >= 0) {
     const url = sender.tab?.url;
-    if (url && extractYouTubeVideoId(url)) {
-      maybeResolveYouTube(tabId, url);
-    } else if (url && extractInstagramMediaId(url)) {
-      maybeResolveInstagram(tabId, url);
+    const spaKey = url ? matchSpaMediaKey(url) : null;
+    if (spaKey) {
+      resolveTabMedia(tabId, url, spaKey);
     }
     broadcastTab(tabId);
     sendResponse({ ok: true });

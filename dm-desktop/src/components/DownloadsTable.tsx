@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  ChevronDown,
+  ChevronRight,
   Copy,
   DownloadCloud,
   ExternalLink,
@@ -10,11 +12,14 @@ import {
   Globe,
   Link2,
   ListPlus,
+  ListVideo,
+  Loader2,
   Pause,
   Play,
   Plus,
   Trash2,
 } from "lucide-react";
+import type { PlaylistPackage } from "../hooks/usePlaylistPackages";
 import type { TaskProgress, TaskSummary } from "../types/download";
 import { basename, formatBytes, formatEta } from "../utils/format";
 import { FileIcon } from "./FileIcon";
@@ -24,6 +29,7 @@ type SortDir = "asc" | "desc";
 
 interface DownloadsTableProps {
   tasks: TaskSummary[];
+  packages?: PlaylistPackage[];
   liveMap: Record<number, TaskProgress>;
   selectedId: number | null;
   daemonOnline: boolean;
@@ -35,6 +41,10 @@ interface DownloadsTableProps {
   onOpenCompletedFile: (filepath: string) => void;
   onOpenFolder: (filepath: string) => void;
   onCopyUrl: (url: string) => void;
+  onTogglePackage?: (pkgId: string) => void;
+  onPausePackage?: (pkgId: string) => void;
+  onResumePackage?: (pkgId: string) => void;
+  onRemovePackage?: (pkgId: string) => void;
   onOpenAdd: () => void;
   onOpenBatch: () => void;
   onOpenGrab: () => void;
@@ -48,6 +58,7 @@ interface ContextMenuState {
 
 export function DownloadsTable({
   tasks,
+  packages = [],
   liveMap,
   selectedId,
   daemonOnline,
@@ -59,6 +70,10 @@ export function DownloadsTable({
   onOpenCompletedFile,
   onOpenFolder,
   onCopyUrl,
+  onTogglePackage,
+  onPausePackage,
+  onResumePackage,
+  onRemovePackage,
   onOpenAdd,
   onOpenBatch,
   onOpenGrab,
@@ -136,6 +151,130 @@ export function DownloadsTable({
     );
   }
 
+  const { activePackages, standaloneTasks } = useMemo(() => {
+    const claimedTaskIds = new Set<number>();
+    const grouped = packages
+      .map((pkg) => {
+        const children = sortedTasks.filter((t) => {
+          const matched =
+            pkg.taskIds.includes(t.id) || pkg.filenames.includes(basename(t.filepath));
+          if (matched) claimedTaskIds.add(t.id);
+          return matched;
+        });
+        return { pkg, children };
+      })
+      .filter(({ pkg, children }) => pkg.status === "queuing" || children.length > 0);
+
+    const standalone = sortedTasks.filter((t) => !claimedTaskIds.has(t.id));
+    return { activePackages: grouped, standaloneTasks: standalone };
+  }, [packages, sortedTasks]);
+
+  function renderTaskRow(t: TaskSummary, isChild = false) {
+    const live = liveMap[t.id];
+    const status = live?.status || t.status;
+    const total = live?.total_size ?? t.total_size;
+    const done =
+      status === "COMPLETED" && total
+        ? total
+        : live?.downloaded_bytes ?? t.downloaded_bytes;
+    const pct =
+      status === "COMPLETED"
+        ? 100
+        : total && total > 0
+        ? Math.min(100, (done / total) * 100)
+        : 0;
+    const name = basename(t.filepath);
+    const isDownloading = status === "DOWNLOADING";
+    const isCompleted = status === "COMPLETED";
+
+    return (
+      <tr
+        key={t.id}
+        className={`${selectedId === t.id ? "selected" : ""} ${isChild ? "playlist-child-row" : ""}`}
+        onClick={() => onSelectTask(t.id)}
+        onDoubleClick={() => isCompleted && onOpenCompletedFile(t.filepath)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onSelectTask(t.id);
+          const menuW = 210;
+          const menuH = 260;
+          const x = Math.min(e.clientX, window.innerWidth - menuW - 10);
+          const y = Math.min(e.clientY, window.innerHeight - menuH - 10);
+          setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), task: { ...t, status } });
+        }}
+      >
+        <td className={`filename-cell ${isChild ? "child-indent" : ""}`} title={t.filepath}>
+          <FileIcon filename={name} size={16} />
+          <span className="task-id">#{t.id}</span>
+          <span className="fname">{name}</span>
+        </td>
+        <td className="mono">{formatBytes(total)}</td>
+        <td>
+          <div className="prog-cell">
+            <div className="prog-track">
+              <div
+                className={`prog-fill status-${status.toLowerCase()} ${
+                  isDownloading ? "animated" : ""
+                }`}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+            <span className="prog-pct">{pct.toFixed(1)}%</span>
+          </div>
+        </td>
+        <td>
+          <span className={`pill pill-${status.toLowerCase()}`}>{status}</span>
+        </td>
+        <td className="mono">
+          {isDownloading && live ? `${formatBytes(live.speed_bps)}/s` : "--"}
+        </td>
+        <td className="eta-action-cell">
+          <span className="mono eta-text">
+            {isDownloading && live ? formatEta(live.eta_secs) : "--"}
+          </span>
+          <div className="row-quick-actions" onClick={(e) => e.stopPropagation()}>
+            {isDownloading ? (
+              <button
+                type="button"
+                className="row-act-btn"
+                title="Pause"
+                onClick={() => onPauseTask(t.id)}
+              >
+                <Pause size={12} />
+              </button>
+            ) : !isCompleted ? (
+              <button
+                type="button"
+                className="row-act-btn"
+                title="Resume"
+                onClick={() => onResumeTask(t.id)}
+              >
+                <Play size={12} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="row-act-btn"
+                title="Open File"
+                onClick={() => onOpenCompletedFile(t.filepath)}
+              >
+                <ExternalLink size={12} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="row-act-btn"
+              title="Open Folder"
+              onClick={() => onOpenFolder(t.filepath)}
+            >
+              <FolderOpen size={12} />
+            </button>
+          </div>
+        </td>
+      </tr>
+    );
+  }
+
   return (
     <div className="table-wrap">
       <table className="dl-table">
@@ -162,7 +301,7 @@ export function DownloadsTable({
           </tr>
         </thead>
         <tbody>
-          {sortedTasks.length === 0 ? (
+          {sortedTasks.length === 0 && activePackages.length === 0 ? (
             <tr>
               <td colSpan={6} className="empty-state-cell">
                 <div className="empty-state-card">
@@ -196,111 +335,132 @@ export function DownloadsTable({
               </td>
             </tr>
           ) : (
-            sortedTasks.map((t) => {
-              const live = liveMap[t.id];
-              const status = live?.status || t.status;
-              const total = live?.total_size ?? t.total_size;
-              const done =
-                status === "COMPLETED" && total
-                  ? total
-                  : live?.downloaded_bytes ?? t.downloaded_bytes;
-              const pct =
-                status === "COMPLETED"
-                  ? 100
-                  : total && total > 0
-                  ? Math.min(100, (done / total) * 100)
-                  : 0;
-              const name = basename(t.filepath);
-              const isDownloading = status === "DOWNLOADING";
-              const isCompleted = status === "COMPLETED";
+            <>
+              {activePackages.map(({ pkg, children }) => {
+                let totalSize = 0;
+                let totalDone = 0;
+                let totalSpeed = 0;
+                let downloadingCount = 0;
+                let completedCount = 0;
+                for (const c of children) {
+                  const l = liveMap[c.id];
+                  const st = l?.status || c.status;
+                  const tot = l?.total_size ?? c.total_size ?? 0;
+                  const dn = st === "COMPLETED" && tot ? tot : l?.downloaded_bytes ?? c.downloaded_bytes;
+                  totalSize += tot;
+                  totalDone += dn;
+                  if (st === "DOWNLOADING") {
+                    downloadingCount++;
+                    totalSpeed += l?.speed_bps ?? 0;
+                  }
+                  if (st === "COMPLETED") completedCount++;
+                }
+                const pct =
+                  pkg.status !== "queuing" && children.length > 0 && completedCount === children.length
+                    ? 100
+                    : totalSize > 0
+                    ? Math.min(100, (totalDone / totalSize) * 100)
+                    : pkg.totalCount > 0
+                    ? Math.min(100, (completedCount / pkg.totalCount) * 100)
+                    : 0;
+                const pkgStatus =
+                  pkg.status === "queuing"
+                    ? `QUEUING ${pkg.queuedCount}/${pkg.totalCount}`
+                    : downloadingCount > 0
+                    ? "DOWNLOADING"
+                    : children.length > 0 && completedCount === children.length
+                    ? "COMPLETED"
+                    : "PAUSED";
+                const pillKey =
+                  pkg.status === "queuing" || downloadingCount > 0
+                    ? "downloading"
+                    : pkgStatus === "COMPLETED"
+                    ? "completed"
+                    : "paused";
 
-              return (
-                <tr
-                  key={t.id}
-                  className={selectedId === t.id ? "selected" : ""}
-                  onClick={() => onSelectTask(t.id)}
-                  onDoubleClick={() => isCompleted && onOpenCompletedFile(t.filepath)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    onSelectTask(t.id);
-                    const menuW = 210;
-                    const menuH = 260;
-                    const x = Math.min(e.clientX, window.innerWidth - menuW - 10);
-                    const y = Math.min(e.clientY, window.innerHeight - menuH - 10);
-                    setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), task: { ...t, status } });
-                  }}
-                >
-                  <td className="filename-cell" title={t.filepath}>
-                    <FileIcon filename={name} size={16} />
-                    <span className="task-id">#{t.id}</span>
-                    <span className="fname">{name}</span>
-                  </td>
-                  <td className="mono">{formatBytes(total)}</td>
-                  <td>
-                    <div className="prog-cell">
-                      <div className="prog-track">
-                        <div
-                          className={`prog-fill status-${status.toLowerCase()} ${
-                            isDownloading ? "animated" : ""
-                          }`}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                      <span className="prog-pct">{pct.toFixed(1)}%</span>
-                    </div>
-                  </td>
-                  <td>
-                    <span className={`pill pill-${status.toLowerCase()}`}>{status}</span>
-                  </td>
-                  <td className="mono">
-                    {isDownloading && live ? `${formatBytes(live.speed_bps)}/s` : "--"}
-                  </td>
-                  <td className="eta-action-cell">
-                    <span className="mono eta-text">
-                      {isDownloading && live ? formatEta(live.eta_secs) : "--"}
-                    </span>
-                    <div className="row-quick-actions" onClick={(e) => e.stopPropagation()}>
-                      {isDownloading ? (
-                        <button
-                          type="button"
-                          className="row-act-btn"
-                          title="Pause"
-                          onClick={() => onPauseTask(t.id)}
-                        >
-                          <Pause size={12} />
-                        </button>
-                      ) : !isCompleted ? (
-                        <button
-                          type="button"
-                          className="row-act-btn"
-                          title="Resume"
-                          onClick={() => onResumeTask(t.id)}
-                        >
-                          <Play size={12} />
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="row-act-btn"
-                          title="Open File"
-                          onClick={() => onOpenCompletedFile(t.filepath)}
-                        >
-                          <ExternalLink size={12} />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="row-act-btn"
-                        title="Open Folder"
-                        onClick={() => onOpenFolder(t.filepath)}
-                      >
-                        <FolderOpen size={12} />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })
+                return (
+                  <Fragment key={pkg.id}>
+                    <tr
+                      className="playlist-pkg-row"
+                      onClick={() => onTogglePackage?.(pkg.id)}
+                    >
+                      <td className="filename-cell" title={pkg.title}>
+                        <span className="pkg-chevron">
+                          {pkg.expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                        </span>
+                        <ListVideo size={16} className="pkg-icon" />
+                        <span className="fname">{pkg.title}</span>
+                        <span className="pkg-badge">
+                          {pkg.status === "queuing" ? (
+                            <>
+                              <Loader2 size={10} className="spin" /> {pkg.queuedCount}/{pkg.totalCount}
+                            </>
+                          ) : (
+                            `${completedCount}/${children.length} done`
+                          )}
+                        </span>
+                      </td>
+                      <td className="mono">{totalSize > 0 ? formatBytes(totalSize) : "--"}</td>
+                      <td>
+                        <div className="prog-cell">
+                          <div className="prog-track">
+                            <div
+                              className={`prog-fill status-${pillKey} ${
+                                pillKey === "downloading" ? "animated" : ""
+                              }`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <span className="prog-pct">{pct.toFixed(1)}%</span>
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`pill pill-${pillKey}`}>{pkgStatus}</span>
+                      </td>
+                      <td className="mono">
+                        {totalSpeed > 0 ? `${formatBytes(totalSpeed)}/s` : "--"}
+                      </td>
+                      <td className="eta-action-cell">
+                        <span className="mono eta-text">
+                          {pkg.status === "queuing" ? "Queuing" : `${children.length} files`}
+                        </span>
+                        <div className="row-quick-actions" onClick={(e) => e.stopPropagation()}>
+                          {downloadingCount > 0 ? (
+                            <button
+                              type="button"
+                              className="row-act-btn"
+                              title="Pause Playlist"
+                              onClick={() => onPausePackage?.(pkg.id)}
+                            >
+                              <Pause size={12} />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="row-act-btn"
+                              title="Resume Playlist"
+                              onClick={() => onResumePackage?.(pkg.id)}
+                            >
+                              <Play size={12} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="row-act-btn"
+                            title="Remove Playlist Package"
+                            onClick={() => onRemovePackage?.(pkg.id)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                    {pkg.expanded && children.map((child) => renderTaskRow(child, true))}
+                  </Fragment>
+                );
+              })}
+              {standaloneTasks.map((t) => renderTaskRow(t, false))}
+            </>
           )}
         </tbody>
       </table>

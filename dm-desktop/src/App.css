@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0b0f17;
   --panel: #111824;
   --panel-alt: #182233;
@@ -16,11 +17,14 @@
   --coffee: #f59e0b;
   --coffee-hover: #d97706;
   --red: #ef4444;
+  --danger: #f87171;
+  --info: #38bdf8;
   --shadow-lg: 0 22px 54px rgba(0, 0, 0, 0.6);
   --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.28);
 }
 
 :root[data-theme="light"] {
+  color-scheme: light;
   --bg: #f3f6fb;
   --panel: #ffffff;
   --panel-alt: #eef2f8;
@@ -34,6 +38,10 @@
   --accent-hover: #1d4ed8;
   --accent-soft: rgba(37, 99, 235, 0.12);
   --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.16);
+  --green: #15803d;
+  --amber: #b45309;
+  --danger: #dc2626;
+  --info: #0284c7;
   --shadow-sm: 0 4px 12px rgba(15, 23, 42, 0.08);
 }
 
@@ -1129,11 +1137,13 @@ body,
 .modal-backdrop {
   position: fixed;
   inset: 0;
+  padding: 16px;
   background: rgba(0, 0, 0, 0.62);
   backdrop-filter: blur(3px);
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow-y: auto;
   z-index: 50;
   animation: fadeIn 0.14s ease;
 }
@@ -1147,7 +1157,9 @@ body,
 }
 .modal {
   width: 460px;
-  max-width: calc(100vw - 28px);
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -1471,4 +1483,119 @@ body,
 .toast.error {
   color: #f87171;
   border-color: var(--red);
+}
+
+/* Theme-safe native dropdowns, inputs & menus (prevents unreadable GTK/WebView menus) */
+select,
+option,
+optgroup {
+  background-color: var(--panel);
+  color: var(--text);
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 0.85;
+}
+.modal-lg {
+  width: 560px;
+}
+.modal-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.url-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.url-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+.url-input-row .btn {
+  flex-shrink: 0;
+}
+.ctx-item.danger {
+  color: var(--danger);
+}
+.btn.active-btn {
+  border-color: var(--info);
+  color: var(--info);
+}
+.queue-pill-live {
+  color: var(--info);
+}
+:root[data-theme="light"] .btn.danger:hover:not(:disabled) {
+  color: #dc2626;
+}
+:root[data-theme="light"] .seg-chip.state-downloading {
+  border-color: #0284c7;
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.08);
+}
+:root[data-theme="light"] .seg-chip.state-done {
+  border-color: #16a34a;
+  color: #15803d;
+  background: rgba(22, 163, 74, 0.08);
+}
+:root[data-theme="light"] .seg-chip.state-connecting {
+  border-color: #d97706;
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.08);
+}
+:root[data-theme="light"] .status-pill.st-downloading,
+:root[data-theme="light"] .badge-downloading {
+  color: #1d4ed8;
+}
+:root[data-theme="light"] .modal-backdrop {
+  background: rgba(15, 23, 42, 0.45);
+}
+
+/* Collapsible Playlist Package Rows (JDownloader-style) */
+.playlist-pkg-row {
+  background: var(--panel-alt);
+  font-weight: 600;
+}
+.playlist-pkg-row:hover {
+  background: var(--panel-hover) !important;
+}
+.pkg-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.pkg-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.pkg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent-light);
+  flex-shrink: 0;
+}
+.playlist-child-row {
+  background: rgba(148, 163, 184, 0.03);
+}
+.playlist-child-row .filename-cell.child-indent {
+  padding-left: 34px;
+  position: relative;
+}
+.playlist-child-row .filename-cell.child-indent::before {
+  content: "";
+  position: absolute;
+  left: 18px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--border);
 }

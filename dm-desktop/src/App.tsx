@@ -13,6 +13,7 @@ import { loadSettings, saveSettings, type AppSettings } from "./components/setti
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
 import { useDownloadEngine } from "./hooks/useDownloadEngine";
+import { usePlaylistPackages } from "./hooks/usePlaylistPackages";
 import type { CategoryKey } from "./types/download";
 import { basename, formatBytes, getFileCategory } from "./utils/format";
 import "./App.css";
@@ -82,6 +83,13 @@ export default function App() {
     toggleAutostart,
   } = useDownloadEngine(settings, selectedId, clearSelection, showToast);
 
+  const {
+    packages: playlistPackages,
+    togglePackage,
+    dropPackage,
+    startPlaylistDownload,
+  } = usePlaylistPackages(refreshList, startNow, showToast);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", settings.theme);
     saveSettings(settings);
@@ -90,6 +98,47 @@ export default function App() {
   const cleanTasks = useMemo(
     () => tasks.filter((t) => !basename(t.filepath).startsWith(".dm_")),
     [tasks]
+  );
+
+  const handlePausePackage = useCallback(
+    (pkgId: string) => {
+      const pkg = playlistPackages.find((p) => p.id === pkgId);
+      if (!pkg) return;
+      for (const t of cleanTasks) {
+        if (pkg.taskIds.includes(t.id) || pkg.filenames.includes(basename(t.filepath))) {
+          pauseTask(t.id);
+        }
+      }
+    },
+    [cleanTasks, pauseTask, playlistPackages]
+  );
+
+  const handleResumePackage = useCallback(
+    (pkgId: string) => {
+      const pkg = playlistPackages.find((p) => p.id === pkgId);
+      if (!pkg) return;
+      for (const t of cleanTasks) {
+        if (pkg.taskIds.includes(t.id) || pkg.filenames.includes(basename(t.filepath))) {
+          resumeTask(t.id);
+        }
+      }
+    },
+    [cleanTasks, playlistPackages, resumeTask]
+  );
+
+  const handleRemovePackage = useCallback(
+    async (pkgId: string) => {
+      const pkg = playlistPackages.find((p) => p.id === pkgId);
+      if (pkg) {
+        for (const t of cleanTasks) {
+          if (pkg.taskIds.includes(t.id) || pkg.filenames.includes(basename(t.filepath))) {
+            await removeTask(t.id, false);
+          }
+        }
+      }
+      dropPackage(pkgId);
+    },
+    [cleanTasks, dropPackage, playlistPackages, removeTask]
   );
 
   const visibleTasks = useMemo(() => {
@@ -338,6 +387,7 @@ export default function App() {
         <main className="main-pane">
           <DownloadsTable
             tasks={visibleTasks}
+            packages={playlistPackages}
             liveMap={liveMap}
             selectedId={selectedId}
             daemonOnline={daemonOnline}
@@ -352,6 +402,10 @@ export default function App() {
             onOpenCompletedFile={(filepath) => openPath(filepath, false)}
             onOpenFolder={(filepath) => openPath(filepath, true)}
             onCopyUrl={handleCopyUrl}
+            onTogglePackage={togglePackage}
+            onPausePackage={handlePausePackage}
+            onResumePackage={handleResumePackage}
+            onRemovePackage={handleRemovePackage}
             onOpenAdd={() => {
               setDroppedUrl("");
               setAddOpen(true);
@@ -415,6 +469,7 @@ export default function App() {
           initialUrl={droppedUrl}
           onUpdateCategoryPath={handleUpdateCategoryPath}
           onStartNow={startNow}
+          onStartPlaylist={startPlaylistDownload}
           onDownloadLater={downloadLater}
           onClose={() => {
             setAddOpen(false);

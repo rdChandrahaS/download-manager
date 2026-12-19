@@ -1,5 +1,12 @@
+mod media_provider;
 mod os_platform;
 mod updater;
+
+use media_provider::{
+    CompositeMediaProvider, FormatSelectionParams, HttpExtractorProvider, MediaProvider,
+    YtDlpCliProvider,
+};
+use std::sync::Arc;
 
 use os_platform::{
     get_autostart_enabled, install_bridge, is_daemon_reachable, open_target_path, open_url,
@@ -393,238 +400,26 @@ fn start_progress_listener(app: AppHandle) {
 
 
 #[tauri::command]
-async fn resolve_media(url: String, proxy_url: Option<String>) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(40))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .post("http://127.0.0.1:17890/resolve")
-        .json(&json!({ "url": url, "proxy": proxy_url }))
-        .send()
-        .await
-        .map_err(|e| format!("Extractor offline or unreachable: {}", e))?;
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Media extraction failed: {}", body));
-    }
-    resp.json::<Value>().await.map_err(|e| e.to_string())
-}
-
-async fn fallback_resolve_playlist_ytdlp(url: &str, proxy_url: Option<&str>) -> Result<Value, String> {
-    let mut cmd = tokio::process::Command::new("yt-dlp");
-    cmd.args(["-4", "--flat-playlist", "--dump-single-json", "--no-warnings"]);
-    if let Some(p) = proxy_url {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            cmd.args(["--proxy", trimmed]);
-        }
-    }
-    cmd.arg(url);
-
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run yt-dlp fallback for playlist: {}", e))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("yt-dlp playlist failed: {}", err.trim()));
-    }
-    let raw: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    let title = raw.get("title").and_then(|v| v.as_str()).unwrap_or("Playlist").to_string();
-    let mut entries = Vec::new();
-    if let Some(arr) = raw.get("entries").and_then(|v| v.as_array()) {
-        for (idx, entry) in arr.iter().enumerate() {
-            let id = entry
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| (idx + 1).to_string());
-            let mut eurl = entry
-                .get("url")
-                .or_else(|| entry.get("webpage_url"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if !eurl.is_empty() && !eurl.starts_with("http") {
-                eurl = format!("https://www.youtube.com/watch?v={}", eurl);
-            }
-            if eurl.is_empty() {
-                continue;
-            }
-            let etitle = entry
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Video")
-                .to_string();
-            let duration = entry.get("duration").and_then(|v| v.as_f64());
-            entries.push(json!({
-                "id": id,
-                "title": etitle,
-                "url": eurl,
-                "duration": duration
-            }));
-        }
-    }
-    Ok(json!({
-        "title": title,
-        "count": entries.len(),
-        "entries": entries
-    }))
-}
-
-async fn fallback_select_format_ytdlp(
-    url: &str,
-    max_height: i32,
-    audio_only: bool,
-    proxy_url: Option<&str>,
+async fn resolve_media(
+    provider: tauri::State<'_, Arc<dyn MediaProvider>>,
+    url: String,
+    proxy_url: Option<String>,
 ) -> Result<Value, String> {
-    let mut cmd = tokio::process::Command::new("yt-dlp");
-    cmd.args(["-4", "--no-playlist", "--no-warnings", "--skip-download", "-J"]);
-    if let Some(p) = proxy_url {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            cmd.args(["--proxy", trimmed]);
-        }
-    }
-    cmd.arg(url);
-
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run yt-dlp fallback: {}", e))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("yt-dlp format lookup failed: {}", err.trim()));
-    }
-    let raw: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    let title = raw.get("title").and_then(|v| v.as_str()).unwrap_or("video").to_string();
-    let formats = raw.get("formats").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-    let mut best_audio: Option<(f64, String, String)> = None;
-    let mut videos: Vec<(i64, bool, String, String, String)> = Vec::new();
-
-    for f in &formats {
-        let furl = match f.get("url").and_then(|v| v.as_str()) {
-            Some(u) if !u.is_empty() => u.to_string(),
-            _ => continue,
-        };
-        let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
-        let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
-        let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("mp4").to_string();
-        let height = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
-        let abr = f.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0);
-
-        if vcodec == "none" && acodec != "none" {
-            if best_audio.as_ref().map(|a| abr > a.0).unwrap_or(true) {
-                best_audio = Some((abr, furl, ext));
-            }
-        } else if vcodec != "none" && height > 0 {
-            let has_audio = acodec != "none";
-            videos.push((height, has_audio, furl, ext, vcodec.to_string()));
-        }
-    }
-
-    if audio_only {
-        if let Some((_, aurl, aext)) = best_audio {
-            return Ok(json!({
-                "id": "ytdlp-audio",
-                "kind": "audio",
-                "resolution": "Audio Only",
-                "audioQuality": "Best Audio",
-                "codec": aext.to_uppercase(),
-                "height": -1,
-                "sizeBytes": 0,
-                "videoUrl": aurl,
-                "audioUrl": null,
-                "ext": aext,
-                "title": title,
-                "headers": {}
-            }));
-        }
-    }
-
-    if videos.is_empty() {
-        return Err("No downloadable video formats found".to_string());
-    }
-
-    let target_h = if max_height > 0 {
-        let cap = max_height as i64;
-        videos
-            .iter()
-            .filter(|v| v.0 <= cap)
-            .map(|v| v.0)
-            .max()
-            .unwrap_or_else(|| videos.iter().map(|v| v.0).min().unwrap_or(0))
-    } else {
-        videos.iter().map(|v| v.0).max().unwrap_or(0)
-    };
-
-    let chosen = videos
-        .into_iter()
-        .filter(|v| v.0 == target_h)
-        .max_by_key(|v| v.1)
-        .ok_or_else(|| "No matching resolution found".to_string())?;
-
-    let (h, has_audio, vurl, vext, vcodec) = chosen;
-    if !has_audio {
-        if let Some((_, aurl, _)) = best_audio {
-            return Ok(json!({
-                "id": format!("ytdlp-mux-{}", h),
-                "kind": "muxed",
-                "resolution": format!("{}p", h),
-                "audioQuality": "Best Audio",
-                "codec": vcodec,
-                "height": h,
-                "sizeBytes": 0,
-                "videoUrl": vurl,
-                "audioUrl": aurl,
-                "ext": "mp4",
-                "title": title,
-                "headers": {}
-            }));
-        }
-    }
-
-    Ok(json!({
-        "id": format!("ytdlp-{}", h),
-        "kind": if vurl.contains(".m3u8") || vurl.contains(".mpd") { "hls" } else { "direct" },
-        "resolution": format!("{}p", h),
-        "audioQuality": if has_audio { "Built-in Audio" } else { "No Audio" },
-        "codec": vcodec,
-        "height": h,
-        "sizeBytes": 0,
-        "videoUrl": vurl,
-        "audioUrl": null,
-        "ext": vext,
-        "title": title,
-        "headers": {}
-    }))
+    provider.resolve_media(&url, proxy_url.as_deref()).await
 }
 
 #[tauri::command]
-async fn resolve_playlist(url: String, proxy_url: Option<String>) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
-    if let Ok(resp) = client
-        .post("http://127.0.0.1:17890/resolve-playlist")
-        .json(&json!({ "url": url, "proxy": proxy_url }))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                return Ok(val);
-            }
-        }
-    }
-    fallback_resolve_playlist_ytdlp(&url, proxy_url.as_deref()).await
+async fn resolve_playlist(
+    provider: tauri::State<'_, Arc<dyn MediaProvider>>,
+    url: String,
+    proxy_url: Option<String>,
+) -> Result<Value, String> {
+    provider.resolve_playlist(&url, proxy_url.as_deref()).await
 }
 
 #[tauri::command]
 async fn select_media_format(
+    provider: tauri::State<'_, Arc<dyn MediaProvider>>,
     url: String,
     max_height: i32,
     preferred_codec: String,
@@ -632,30 +427,15 @@ async fn select_media_format(
     audio_only: bool,
     proxy_url: Option<String>,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(45))
-        .build()
-        .map_err(|e| e.to_string())?;
-    if let Ok(resp) = client
-        .post("http://127.0.0.1:17890/select-format")
-        .json(&json!({
-            "url": url,
-            "maxHeight": max_height,
-            "preferredCodec": preferred_codec,
-            "audioPref": audio_pref,
-            "audioOnly": audio_only,
-            "proxy": proxy_url
-        }))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                return Ok(val);
-            }
-        }
-    }
-    fallback_select_format_ytdlp(&url, max_height, audio_only, proxy_url.as_deref()).await
+    let params = FormatSelectionParams {
+        url,
+        max_height,
+        preferred_codec,
+        audio_pref,
+        audio_only,
+        proxy_url,
+    };
+    provider.select_format(&params).await
 }
 
 #[tauri::command]
@@ -711,6 +491,10 @@ pub fn run() {
             }
         }))
         .manage(SidecarState::new())
+        .manage(Arc::new(CompositeMediaProvider::new(vec![
+            Arc::new(HttpExtractorProvider::new("http://127.0.0.1:17890")),
+            Arc::new(YtDlpCliProvider),
+        ])) as Arc<dyn MediaProvider>)
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             ensure_sidecars_running(app.handle());
