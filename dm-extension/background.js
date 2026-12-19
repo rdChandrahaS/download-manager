@@ -489,19 +489,39 @@ async function parseHlsPlaylist(tabId, masterUrl) {
     const lines = text.split(/\r?\n/);
     const hasSeparateAudio = /#EXT-X-MEDIA:[^\n]*TYPE=AUDIO/i.test(text);
 
+    const inferHeightFromText = (str) => {
+      if (!str) return 0;
+      const m = str.match(/(?:^|[^0-9])(2160|1440|1080|720|540|480|360|240)p(?:$|[^a-z0-9])/i);
+      if (m) return parseInt(m[1], 10);
+      if (/(?:^|[^a-z0-9])4k(?:$|[^a-z0-9])/i.test(str)) return 2160;
+      return 0;
+    };
+
     let foundVariants = 0;
     let maxHeight = 0;
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (line.startsWith("#EXT-X-STREAM-INF:")) {
-        const nextUrl = lines[i + 1]?.trim();
-        if (!nextUrl || nextUrl.startsWith("#")) continue;
+        // Advance past blank lines or extra #EXT tags to find the variant URI
+        let nextUrl = "";
+        for (let j = i + 1; j < Math.min(i + 6, lines.length); j++) {
+          const cand = lines[j].trim();
+          if (!cand || cand.startsWith("#")) continue;
+          nextUrl = cand;
+          break;
+        }
+        if (!nextUrl) continue;
         const absUrl = new URL(nextUrl, masterUrl).href;
         const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+        const nameMatch = line.match(/NAME="([^"]+)"/i);
         const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
-        const height = resMatch ? parseInt(resMatch[2], 10) : 0;
+        const height =
+          (resMatch ? parseInt(resMatch[2], 10) : 0) ||
+          inferHeightFromText(nameMatch?.[1]) ||
+          inferHeightFromText(nextUrl) ||
+          inferHeightFromText(absUrl);
         if (height > maxHeight) maxHeight = height;
-        const res = resMatch
+        const res = height
           ? `${height}p`
           : bwMatch
           ? `${Math.round(parseInt(bwMatch[1], 10) / 1000)}k`
@@ -539,13 +559,14 @@ async function parseHlsPlaylist(tabId, masterUrl) {
     }
 
     if (foundVariants === 0 && text.includes("#EXTINF")) {
+      const inferredH = inferHeightFromText(masterUrl);
       addMedia(tabId, {
         id: `hls-${masterUrl}`,
         kind: "hls",
-        resolution: "HLS Stream",
+        resolution: inferredH ? `${inferredH}p` : "HLS Stream",
         audioQuality: "HLS Audio",
         codec: "HLS",
-        height: 1,
+        height: inferredH || 1,
         sizeBytes: 0,
         videoUrl: masterUrl,
         ext: "mp4",

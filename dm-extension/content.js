@@ -302,6 +302,24 @@
       menuEl.appendChild(more);
     }
 
+    const scanMore = document.createElement("div");
+    scanMore.className = "more-btn";
+    scanMore.textContent = "⚡ Scan for higher qualities (1080p / 4K)";
+    scanMore.addEventListener("click", (e) => {
+      e.stopPropagation();
+      scanMore.textContent = "Scanning via Media Extractor...";
+      showToast("Scanning page for higher qualities...");
+      chrome.runtime.sendMessage({ type: "DM_FORCE_RESOLVE", url: location.href }, (res) => {
+        if (res?.ok && res.count > 0) {
+          showToast(`Found ${res.count} quality option(s)!`);
+        } else {
+          scanMore.textContent = "⚡ Scan for higher qualities (retry)";
+          showToast(res?.error || "No additional qualities found", true);
+        }
+      });
+    });
+    menuEl.appendChild(scanMore);
+
     positionVideoOverlay();
   }
 
