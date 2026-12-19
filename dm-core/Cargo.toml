@@ -1,6 +1,6 @@
 [package]
 name = "dm-core"
-version = "4.0.0"
+version = "4.0.1"
 edition = "2021"
 description = "Download Manager core multi-connection daemon and CLI"
 license = "MIT"

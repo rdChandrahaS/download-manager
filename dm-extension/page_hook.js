@@ -181,7 +181,7 @@
     return (parseInt(m[1] || "0", 10) * 3600) + (parseInt(m[2] || "0", 10) * 60) + parseFloat(m[3] || "0");
   }
 
-  function parseDashXml(xmlStr, titleHint) {
+  function parseDashXml(xmlStr, titleHint, sourceUrl) {
     try {
       const doc = new DOMParser().parseFromString(xmlStr, "application/xml");
       const mpd = doc.querySelector("MPD");
@@ -190,13 +190,18 @@
       const sets = Array.from(doc.querySelectorAll("AdaptationSet"));
       const videos = [];
       const audios = [];
+      let segmentedMaxHeight = 0;
 
       for (const set of sets) {
         const setMime = set.getAttribute("mimeType") || "";
         const setType = set.getAttribute("contentType") || "";
-        if (set.querySelector("SegmentTemplate, SegmentList")) continue;
+        const setSegmented = Boolean(set.querySelector("SegmentTemplate, SegmentList"));
         for (const rep of Array.from(set.querySelectorAll("Representation"))) {
-          if (rep.querySelector("SegmentTemplate, SegmentList")) continue;
+          const repHeight = parseInt(rep.getAttribute("height") || "0", 10);
+          if (setSegmented || rep.querySelector("SegmentTemplate, SegmentList")) {
+            if (repHeight > segmentedMaxHeight) segmentedMaxHeight = repHeight;
+            continue;
+          }
           const base = rep.querySelector("BaseURL")?.textContent?.trim();
           if (!base || !base.startsWith("http")) continue;
           const mime = rep.getAttribute("mimeType") || setMime;
@@ -217,7 +222,7 @@
       const bestAudio = audios[0] || null;
       const audioLabel = bestAudio ? `${formatKbps(bestAudio.bw)} ${bestAudio.codec}`.trim() : "No Audio";
 
-      return videos.map((v) => {
+      const out = videos.map((v) => {
         const estSize = dur > 0 && v.bw ? Math.round(((v.bw + (bestAudio?.bw || 0)) / 8) * dur) : 0;
         return {
           id: `dash-${v.height}x${v.width}-${v.bw}`,
@@ -233,6 +238,21 @@
           title: titleHint || document.title,
         };
       });
+      if (out.length === 0 && segmentedMaxHeight > 0 && sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
+        out.push({
+          id: `dash-mpd-${segmentedMaxHeight}-${sourceUrl.slice(-32)}`,
+          kind: "hls",
+          resolution: `${segmentedMaxHeight}p (Full DASH)`,
+          audioQuality: "Auto-Muxed Audio",
+          codec: "DASH",
+          height: segmentedMaxHeight,
+          sizeBytes: 0,
+          videoUrl: sourceUrl,
+          ext: "mp4",
+          title: titleHint || document.title,
+        });
+      }
+      return out;
     } catch {
       return [];
     }
@@ -309,7 +329,7 @@
     if (url.includes("/youtubei/v1/player")) {
       try {
         const items = parseYouTubePlayer(JSON.parse(text));
-        if (items.some((i) => (i.height || 0) >= 720)) emit("MEDIA", items);
+        if (items.length) emit("MEDIA", items);
       } catch {}
       return;
     }
@@ -334,7 +354,7 @@
     }
 
     if (text.trimStart().startsWith("<?xml") && text.includes("<MPD")) {
-      const items = parseDashXml(text, document.title);
+      const items = parseDashXml(text, document.title, url);
       if (items.length) emit("MEDIA", items);
     }
   }
@@ -378,7 +398,7 @@
   function checkGlobals() {
     if (window.ytInitialPlayerResponse) {
       const items = parseYouTubePlayer(window.ytInitialPlayerResponse);
-      if (items.some((i) => (i.height || 0) >= 720)) emit("MEDIA", items);
+      if (items.length) emit("MEDIA", items);
     }
     if (window.__playinfo__) {
       const items = parseBilibiliPlayinfo(window.__playinfo__);

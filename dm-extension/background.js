@@ -105,6 +105,38 @@ function extractYouTubeVideoId(rawUrl) {
   }
 }
 
+async function resolveViaDaemonOrExtractor(pageUrl, headers = {}) {
+  const proxy = getActiveProxyUrl();
+  try {
+    const resp = await sendToDaemon({
+      method: "resolve_media",
+      url: pageUrl,
+      proxy_url: proxy,
+      headers,
+    });
+    if (resp?.type === "resolved_media" && Array.isArray(resp.items) && resp.items.length > 0) {
+      return resp.items;
+    }
+  } catch {}
+
+  // Direct fallback to local dm-extractor HTTP service (works even if native messaging host isn't registered)
+  try {
+    const r = await fetch("http://127.0.0.1:17890/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: pageUrl, proxy, headers }),
+    });
+    if (r.ok) {
+      const data = await r.json();
+      if (Array.isArray(data?.items) && data.items.length > 0) {
+        return data.items;
+      }
+    }
+  } catch {}
+
+  return null;
+}
+
 async function maybeResolveYouTube(tabId, pageUrl) {
   const vid = extractYouTubeVideoId(pageUrl);
   if (!vid) return;
@@ -112,29 +144,41 @@ async function maybeResolveYouTube(tabId, pageUrl) {
   const st = getTab(tabId);
   if (st.resolvedKey === vid) return;
   st.resolvedKey = vid;
+  st.resolving = true;
   st.items.clear();
   st.audios = [];
+  st.ytFallback = [];
 
   try {
-    const resp = await sendToDaemon({
-      method: "resolve_media",
-      url: pageUrl,
-      proxy_url: getActiveProxyUrl(),
-    });
-    if (getTab(tabId).resolvedKey !== vid) return; // user navigated away while resolving
-    if (resp?.type === "resolved_media" && Array.isArray(resp.items)) {
+    const headers = { "User-Agent": navigator.userAgent, Referer: pageUrl };
+    const cookie = await buildCookieHeader(pageUrl);
+    if (cookie) headers["Cookie"] = cookie;
+
+    const items = await resolveViaDaemonOrExtractor(pageUrl, headers);
+    if (getTab(tabId).resolvedKey !== vid) return;
+    st.resolving = false;
+
+    if (items && items.length > 0) {
       st.items.clear();
-      for (const item of resp.items) {
+      for (const item of items) {
         st.items.set(item.id, item);
       }
       broadcastTab(tabId);
+    } else if (st.ytFallback && st.ytFallback.length > 0) {
+      // Desktop app / extractor offline: show page_hook fallback instead of empty popup
+      for (const item of st.ytFallback) {
+        st.items.set(item.id || item.videoUrl, item);
+      }
+      broadcastTab(tabId);
+      st.resolvedKey = null;
+    } else {
+      st.resolvedKey = null;
     }
   } catch {
-    // Allow retry if daemon wasn't ready
+    st.resolving = false;
     if (getTab(tabId).resolvedKey === vid) st.resolvedKey = null;
   }
 }
-
 
 function extractInstagramMediaId(rawUrl) {
   try {
@@ -154,6 +198,7 @@ async function maybeResolveInstagram(tabId, pageUrl) {
   const st = getTab(tabId);
   if (st.resolvedKey === key) return;
   st.resolvedKey = key;
+  st.resolving = true;
   st.items.clear();
   st.audios = [];
   broadcastTab(tabId);
@@ -163,24 +208,49 @@ async function maybeResolveInstagram(tabId, pageUrl) {
     const cookie = await buildCookieHeader(pageUrl);
     if (cookie) headers["Cookie"] = cookie;
 
-    const resp = await sendToDaemon({
-      method: "resolve_media",
-      url: pageUrl,
-      proxy_url: getActiveProxyUrl(),
-      headers,
-    });
+    const items = await resolveViaDaemonOrExtractor(pageUrl, headers);
     if (getTab(tabId).resolvedKey !== key) return;
-    if (resp?.type === "resolved_media" && Array.isArray(resp.items) && resp.items.length > 0) {
+    st.resolving = false;
+
+    if (items && items.length > 0) {
       st.items.clear();
       st.audios = [];
-      for (const item of resp.items) {
+      for (const item of items) {
         st.items.set(item.id, item);
       }
       broadcastTab(tabId);
+    } else {
+      st.resolvedKey = null;
     }
   } catch {
+    st.resolving = false;
     if (getTab(tabId).resolvedKey === key) st.resolvedKey = null;
   }
+}
+
+async function maybeResolveGenericPage(tabId) {
+  if (tabId < 0) return;
+  const st = getTab(tabId);
+  if (st.resolvedKey || st.genericTried) return;
+  st.genericTried = true;
+
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const pageUrl = tab?.url;
+    if (!pageUrl || !pageUrl.startsWith("http")) return;
+    if (extractYouTubeVideoId(pageUrl) || extractInstagramMediaId(pageUrl)) return;
+
+    const headers = { "User-Agent": navigator.userAgent, Referer: pageUrl };
+    const cookie = await buildCookieHeader(pageUrl);
+    if (cookie) headers["Cookie"] = cookie;
+
+    const items = await resolveViaDaemonOrExtractor(pageUrl, headers);
+    if (items && items.length > 0) {
+      for (const item of items) {
+        addMedia(tabId, item);
+      }
+    }
+  } catch {}
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -278,6 +348,19 @@ chrome.webRequest.onHeadersReceived.addListener(
       ct.includes("application/x-mpegurl")
     ) {
       parseHlsPlaylist(details.tabId, url);
+      return;
+    }
+
+    // DASH Manifests (.mpd) — downloads all chunks & joins/muxes via ffmpeg/yt-dlp
+    if (lowUrl.includes(".mpd") || ct.includes("application/dash+xml") || ct.includes("dash+xml")) {
+      parseDashManifest(details.tabId, url);
+      return;
+    }
+
+    // When fragmented 1080p/4K video chunks are detected on any site,
+    // automatically resolve the full page stream via dm-extractor (yt-dlp).
+    if (isMediaSegmentUrl(url)) {
+      maybeResolveGenericPage(details.tabId);
       return;
     }
 
@@ -396,13 +479,30 @@ function handleInstagramWireStream(tabId, rawUrl, ct, hdrs, headerSize) {
 }
 
 async function parseHlsPlaylist(tabId, masterUrl) {
+  const hdrs = recentHeaders.get(masterUrl) || {};
   try {
     const resp = await fetch(masterUrl, { credentials: "include" });
-    if (!resp.ok) return;
+    if (!resp.ok) {
+      addMedia(tabId, {
+        id: `hls-${masterUrl}`,
+        kind: "hls",
+        resolution: "HLS Stream (Best)",
+        audioQuality: "HLS Audio",
+        codec: "HLS",
+        height: 1080,
+        sizeBytes: 0,
+        videoUrl: masterUrl,
+        ext: "mp4",
+        headers: hdrs,
+      });
+      return;
+    }
     const text = await resp.text();
     const lines = text.split(/\r?\n/);
+    const hasSeparateAudio = /#EXT-X-MEDIA:[^\n]*TYPE=AUDIO/i.test(text);
 
     let foundVariants = 0;
+    let maxHeight = 0;
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (line.startsWith("#EXT-X-STREAM-INF:")) {
@@ -412,6 +512,7 @@ async function parseHlsPlaylist(tabId, masterUrl) {
         const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
         const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
         const height = resMatch ? parseInt(resMatch[2], 10) : 0;
+        if (height > maxHeight) maxHeight = height;
         const res = resMatch
           ? `${height}p`
           : bwMatch
@@ -421,17 +522,32 @@ async function parseHlsPlaylist(tabId, masterUrl) {
         addMedia(tabId, {
           id: `hls-${absUrl}`,
           kind: "hls",
-          resolution: res,
-          audioQuality: "HLS Audio",
+          resolution: hasSeparateAudio ? `${res} (Video)` : res,
+          audioQuality: hasSeparateAudio ? "HLS Separate Audio" : "HLS Audio",
           codec: "HLS",
           height,
           sizeBytes: 0,
-          videoUrl: absUrl,
+          videoUrl: hasSeparateAudio && height === maxHeight ? masterUrl : absUrl,
           ext: "mp4",
-          headers: recentHeaders.get(masterUrl) || {},
+          headers: hdrs,
         });
         foundVariants++;
       }
+    }
+
+    if (hasSeparateAudio && maxHeight > 0) {
+      addMedia(tabId, {
+        id: `hls-master-${masterUrl}`,
+        kind: "hls",
+        resolution: `${maxHeight}p (Full HLS)`,
+        audioQuality: "Auto-Muxed Audio",
+        codec: "HLS",
+        height: maxHeight + 1,
+        sizeBytes: 0,
+        videoUrl: masterUrl,
+        ext: "mp4",
+        headers: hdrs,
+      });
     }
 
     if (foundVariants === 0 && text.includes("#EXTINF")) {
@@ -445,10 +561,51 @@ async function parseHlsPlaylist(tabId, masterUrl) {
         sizeBytes: 0,
         videoUrl: masterUrl,
         ext: "mp4",
-        headers: recentHeaders.get(masterUrl) || {},
+        headers: hdrs,
       });
     }
+  } catch {
+    addMedia(tabId, {
+      id: `hls-${masterUrl}`,
+      kind: "hls",
+      resolution: "HLS Stream (Best)",
+      audioQuality: "HLS Audio",
+      codec: "HLS",
+      height: 1080,
+      sizeBytes: 0,
+      videoUrl: masterUrl,
+      ext: "mp4",
+      headers: hdrs,
+    });
+  }
+}
+
+async function parseDashManifest(tabId, mpdUrl) {
+  const hdrs = recentHeaders.get(mpdUrl) || {};
+  let maxHeight = 0;
+  try {
+    const resp = await fetch(mpdUrl, { credentials: "include" });
+    if (resp.ok) {
+      const xml = await resp.text();
+      const matches = xml.matchAll(/height=["'](\d{3,4})["']/gi);
+      for (const m of matches) {
+        const h = parseInt(m[1], 10);
+        if (h > maxHeight && h <= 4320) maxHeight = h;
+      }
+    }
   } catch {}
+  addMedia(tabId, {
+    id: `dash-mpd-${mpdUrl}`,
+    kind: "hls",
+    resolution: maxHeight > 0 ? `${maxHeight}p (Full DASH)` : "DASH Stream (Best)",
+    audioQuality: "Auto-Muxed Audio",
+    codec: "DASH",
+    height: maxHeight || 1080,
+    sizeBytes: 0,
+    videoUrl: mpdUrl,
+    ext: "mp4",
+    headers: hdrs,
+  });
 }
 
 function extractTotalSize(headers) {
@@ -496,6 +653,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "DM_PAGE_MEDIA" && tabId >= 0) {
     const st = getTab(tabId);
+    if (st.resolving && st.resolvedKey && !String(st.resolvedKey).startsWith("ig:")) {
+      st.ytFallback = Array.isArray(msg.items) ? msg.items : [];
+      sendResponse({ ok: true });
+      return false;
+    }
     const isResolvedByDaemon = Boolean(st.resolvedKey) && st.items.size > 0;
     if (!isResolvedByDaemon) {
       for (const item of msg.items || []) {

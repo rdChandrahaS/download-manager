@@ -336,6 +336,7 @@ export function DownloadConfirmModal({
         const audioOnly = maxHeight === -1;
         const effectiveMaxHeight = audioOnly ? 0 : maxHeight;
         let queued = 0;
+        let lastErr = "";
 
         for (let i = 0; i < chosen.length; i++) {
           const entry = chosen[i];
@@ -352,8 +353,13 @@ export function DownloadConfirmModal({
             await enqueueResolvedFormat(fmt, entry.url);
             queued++;
           } catch (err) {
+            lastErr = String(err);
             console.warn(`Skipped playlist item ${entry.title}:`, err);
           }
+        }
+        if (queued === 0) {
+          setPlaylistError(lastErr || "Could not queue any videos from this playlist.");
+          return;
         }
         setQueueProgress(`Queued ${queued} of ${chosen.length} videos.`);
         onClose();
@@ -436,6 +442,29 @@ export function DownloadConfirmModal({
                   onChange={(e) => setUrl(e.target.value)}
                   style={{ flex: 1 }}
                 />
+                {urlLooksPlaylist && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      const trimmed = url.trim();
+                      if (!trimmed) return;
+                      setPlaylistLoading(true);
+                      setPlaylistError(null);
+                      invoke<PlaylistResponse>("resolve_playlist", { url: trimmed, proxyUrl })
+                        .then((res) => {
+                          setPlaylist(res);
+                          setSelectedIds(new Set(res.entries.map((e) => e.id)));
+                        })
+                        .catch((err) => setPlaylistError(String(err)))
+                        .finally(() => setPlaylistLoading(false));
+                    }}
+                    disabled={playlistLoading}
+                  >
+                    {playlistLoading ? <Loader2 size={13} className="spin" /> : <ListVideo size={13} />}
+                    {playlistLoading ? "Loading..." : "Load Playlist"}
+                  </button>
+                )}
                 {urlLooksMedia && !urlLooksPlaylist && (
                   <button
                     type="button"

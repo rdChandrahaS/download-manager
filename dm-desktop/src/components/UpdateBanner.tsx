@@ -99,8 +99,8 @@ export function UpdateBanner({ owner, repo, compact = false, onNotify }: UpdateB
               {checking
                 ? "Checking..."
                 : compact
-                ? `v${info?.current_version ?? "4.0.0"}`
-                : `v${info?.current_version ?? "4.0.0"} · Check Updates`}
+                ? `v${info?.current_version ?? "4.0.1"}`
+                : `v${info?.current_version ?? "4.0.1"} · Check Updates`}
             </span>
           </button>
         )}

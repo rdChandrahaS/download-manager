@@ -122,20 +122,60 @@ pub async fn download_hls(
         cmd.arg("-headers").arg(&header_blob);
     }
 
-    let status = cmd
-        .arg("-i")
-        .arg(playlist_url)
-        .arg("-c")
-        .arg("copy")
-        .arg("-movflags")
-        .arg("+faststart")
-        .arg(output_path)
+    let is_dash = playlist_url.to_lowercase().contains(".mpd");
+    if !is_dash {
+        if let Ok(status) = cmd
+            .arg("-protocol_whitelist")
+            .arg("file,http,https,tcp,tls,crypto")
+            .arg("-i")
+            .arg(playlist_url)
+            .arg("-c")
+            .arg("copy")
+            .arg("-movflags")
+            .arg("+faststart")
+            .arg(output_path)
+            .status()
+            .await
+        {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+
+    // Parallel chunk download + join/mux fallback via yt-dlp (handles DASH .mpd and multi-track HLS)
+    let mut ydl = Command::new("yt-dlp");
+    ydl.args([
+        "-4",
+        "--no-warnings",
+        "--concurrent-fragments",
+        "8",
+        "--merge-output-format",
+        "mp4",
+        "-f",
+        "bv*+ba/b",
+        "-o",
+    ])
+    .arg(output_path);
+
+    ydl.args(["--user-agent", &user_agent]);
+    if let Some(ref_url) = referer {
+        ydl.args(["--referer", ref_url]);
+    }
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("user-agent") && !k.eq_ignore_ascii_case("referer") {
+            ydl.args(["--add-header", &format!("{}: {}", k, v)]);
+        }
+    }
+    ydl.arg(playlist_url);
+
+    let ydl_status = ydl
         .status()
         .await
-        .context("Failed to execute ffmpeg for HLS stream")?;
+        .context("Failed to execute ffmpeg/yt-dlp for chunked HLS/DASH stream")?;
 
-    if !status.success() {
-        return Err(anyhow!("ffmpeg HLS download failed with status {}", status));
+    if !ydl_status.success() {
+        return Err(anyhow!("Chunked HLS/DASH download failed with status {}", ydl_status));
     }
     Ok(())
 }
