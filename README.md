@@ -52,9 +52,9 @@ Ready-to-run installers and standalone binaries (with SHA-256 checksums) are pub
 
 ## Screenshots
 
-| Main Dashboard | Extension popup |
+| Main Dashboard | Browser Extension |
 | :---: | :---: |
-| [docs/images/app-main.png] | [docs/images/extension-popup.png] |
+| ![Main Dashboard](docs/images/app-main.png) | ![Browser Extension](docs/images/extension-popup.png) |
 
 
 ## Project Architecture
