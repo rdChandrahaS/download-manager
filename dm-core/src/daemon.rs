@@ -300,8 +300,8 @@ where
                 message: format!("{:#}", e),
             },
         },
-        RpcRequest::ResolveMedia { url, proxy_url } => {
-            match crate::muxer::resolve_media(&url, proxy_url.as_deref()).await {
+        RpcRequest::ResolveMedia { url, proxy_url, headers } => {
+            match crate::muxer::resolve_media(&url, proxy_url.as_deref(), Some(&headers)).await {
                 Ok((title, items)) => RpcResponse::ResolvedMedia { title, items },
                 Err(e) => RpcResponse::Error {
                     message: format!("{:#}", e),

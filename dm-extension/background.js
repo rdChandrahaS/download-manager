@@ -50,7 +50,8 @@ function broadcastTab(tabId) {
     return it;
   });
 
-  list.sort((a, b) => (b.height || 0) - (a.height || 0));
+  const kindRank = (it) => (it.kind === "muxed" ? 3 : it.kind === "hls" ? 2 : it.kind === "direct" ? 1 : 0);
+  list.sort((a, b) => (b.height || 0) - (a.height || 0) || kindRank(b) - kindRank(a) || (b.sizeBytes || 0) - (a.sizeBytes || 0));
   chrome.tabs.sendMessage(tabId, { type: "DM_MEDIA_UPDATE", items: list }).catch(() => {});
 }
 
@@ -134,6 +135,54 @@ async function maybeResolveYouTube(tabId, pageUrl) {
   }
 }
 
+
+function extractInstagramMediaId(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (!u.hostname.includes("instagram.com")) return null;
+    const m = u.pathname.match(/^\/(?:reel|reels|p|tv)\/([a-zA-Z0-9_-]+)/);
+    return m ? `ig:${m[1]}` : null;
+  } catch {
+    return null;
+  }
+}
+
+async function maybeResolveInstagram(tabId, pageUrl) {
+  const key = extractInstagramMediaId(pageUrl);
+  if (!key) return;
+
+  const st = getTab(tabId);
+  if (st.resolvedKey === key) return;
+  st.resolvedKey = key;
+  st.items.clear();
+  st.audios = [];
+  broadcastTab(tabId);
+
+  try {
+    const headers = { "User-Agent": navigator.userAgent, Referer: pageUrl };
+    const cookie = await buildCookieHeader(pageUrl);
+    if (cookie) headers["Cookie"] = cookie;
+
+    const resp = await sendToDaemon({
+      method: "resolve_media",
+      url: pageUrl,
+      proxy_url: getActiveProxyUrl(),
+      headers,
+    });
+    if (getTab(tabId).resolvedKey !== key) return;
+    if (resp?.type === "resolved_media" && Array.isArray(resp.items) && resp.items.length > 0) {
+      st.items.clear();
+      st.audios = [];
+      for (const item of resp.items) {
+        st.items.set(item.id, item);
+      }
+      broadcastTab(tabId);
+    }
+  } catch {
+    if (getTab(tabId).resolvedKey === key) st.resolvedKey = null;
+  }
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
     tabState.delete(tabId);
@@ -141,6 +190,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   const currentUrl = changeInfo.url || tab?.url;
   if (currentUrl && extractYouTubeVideoId(currentUrl)) {
     maybeResolveYouTube(tabId, currentUrl);
+  } else if (currentUrl && extractInstagramMediaId(currentUrl)) {
+    maybeResolveInstagram(tabId, currentUrl);
   }
 });
 chrome.tabs.onRemoved.addListener((tabId) => tabState.delete(tabId));
@@ -250,12 +301,17 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
 
-    // Generic Progressive Video
+    // Generic Progressive Video (ignore DASH/HLS/CMAF 9-12s media segments)
     if (
       (ct.startsWith("video/") || /\.(mp4|webm|mkv)(\?|$)/i.test(lowUrl)) &&
-      !lowUrl.includes(".m4s") &&
+      !isMediaSegmentUrl(url) &&
       (realSize === 0 || realSize > 120 * 1024)
     ) {
+      const stCheck = getTab(details.tabId);
+      const hasHls = Array.from(stCheck.items.values()).some((it) => it.kind === "hls");
+      if (hasHls && realSize > 0 && realSize < 15 * 1024 * 1024) {
+        return;
+      }
       const cleanUrl = stripByteRangeParams(url);
       addMedia(details.tabId, {
         id: `net-${cleanUrl.slice(0, 140)}`,
@@ -277,6 +333,10 @@ chrome.webRequest.onHeadersReceived.addListener(
 
 function handleInstagramWireStream(tabId, rawUrl, ct, hdrs, headerSize) {
   try {
+    const st = getTab(tabId);
+    if (st.resolvedKey && String(st.resolvedKey).startsWith("ig:") && st.items.size > 0) {
+      return;
+    }
     const u = new URL(rawUrl);
     const isChunked = u.searchParams.has("bytestart") || u.searchParams.has("byteend");
     const efgRaw = u.searchParams.get("efg");
@@ -318,7 +378,7 @@ function handleInstagramWireStream(tabId, rawUrl, ct, hdrs, headerSize) {
         const height = resMatch ? parseInt(resMatch[1], 10) : 0;
         const isDashVideoOnly = isChunked || vTag.includes("dash");
         addMedia(tabId, {
-          id: `ig-wire-${vTag || cleanUrl.slice(-24)}`,
+          id: `ig-wire-${u.pathname.slice(-36)}-${vTag}`,
           kind: "direct",
           needsAudio: isDashVideoOnly,
           resolution: height ? `${height}p` : "",
@@ -427,13 +487,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const url = msg.url || sender.tab?.url;
     if (url && extractYouTubeVideoId(url)) {
       maybeResolveYouTube(tabId, url);
+    } else if (url && extractInstagramMediaId(url)) {
+      maybeResolveInstagram(tabId, url);
     }
     sendResponse({ ok: true });
     return false;
   }
 
   if (msg.type === "DM_PAGE_MEDIA" && tabId >= 0) {
-    for (const item of msg.items || []) addMedia(tabId, item);
+    const st = getTab(tabId);
+    const isResolvedByDaemon = Boolean(st.resolvedKey) && st.items.size > 0;
+    if (!isResolvedByDaemon) {
+      for (const item of msg.items || []) {
+        if (item?.videoUrl && !isMediaSegmentUrl(item.videoUrl)) {
+          addMedia(tabId, item);
+        }
+      }
+    }
     sendResponse({ ok: true });
     return false;
   }
@@ -442,6 +512,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const url = sender.tab?.url;
     if (url && extractYouTubeVideoId(url)) {
       maybeResolveYouTube(tabId, url);
+    } else if (url && extractInstagramMediaId(url)) {
+      maybeResolveInstagram(tabId, url);
     }
     broadcastTab(tabId);
     sendResponse({ ok: true });
@@ -512,11 +584,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
+
+function isMediaSegmentUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const p = u.pathname.toLowerCase();
+    // Standard fragmented/segmented media extensions
+    if (/\.(m4s|m4f|cmfv|cmfa|ts)(\?|$)/i.test(p)) return true;
+    // Common HLS/DASH/CMAF segment path patterns (seg-1, chunk_001, frag2, video_00001.mp4, init.mp4)
+    if (/(?:^|[/_-])(seg|segment|chunk|frag|fragment|init|part|slice)(?:[-_.]?\d+)?(?:[/_.-]|$)/i.test(p)) return true;
+    if (/[_-]\d{3,6}\.(mp4|m4v|webm|m4a)$/i.test(p)) return true;
+    // Segment query parameters
+    for (const k of ["sq", "seg", "segment", "chunk", "frag", "fragment"]) {
+      if (u.searchParams.has(k)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function stripByteRangeParams(rawUrl) {
   try {
     const u = new URL(rawUrl);
     u.searchParams.delete("bytestart");
     u.searchParams.delete("byteend");
+    u.searchParams.delete("range");
     return u.toString();
   } catch {
     return rawUrl;

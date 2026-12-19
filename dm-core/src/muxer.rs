@@ -17,6 +17,7 @@ struct ExtractorResponse {
 pub async fn resolve_media(
     url: &str,
     proxy_url: Option<&str>,
+    headers: Option<&HashMap<String, String>>,
 ) -> Result<(String, Vec<ResolvedFormat>)> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(35))
@@ -24,7 +25,7 @@ pub async fn resolve_media(
 
     match client
         .post("http://127.0.0.1:17890/resolve")
-        .json(&json!({ "url": url, "proxy": proxy_url }))
+        .json(&json!({ "url": url, "proxy": proxy_url, "headers": headers }))
         .send()
         .await
     {

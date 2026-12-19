@@ -68,8 +68,12 @@
         map.set(key, item);
       }
     }
+    const rank = (it) => (it.kind === "muxed" ? 3 : it.kind === "hls" ? 2 : it.kind === "direct" ? 1 : 0);
     return Array.from(map.values()).sort(
-      (a, b) => (b.height || 0) - (a.height || 0) || (b.sizeBytes || 0) - (a.sizeBytes || 0)
+      (a, b) =>
+        (b.height || 0) - (a.height || 0) ||
+        rank(b) - rank(a) ||
+        (b.sizeBytes || 0) - (a.sizeBytes || 0)
     );
   }
 

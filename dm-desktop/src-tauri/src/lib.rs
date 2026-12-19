@@ -391,6 +391,120 @@ fn start_progress_listener(app: AppHandle) {
     });
 }
 
+
+#[tauri::command]
+async fn resolve_media(url: String, proxy_url: Option<String>) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(40))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post("http://127.0.0.1:17890/resolve")
+        .json(&json!({ "url": url, "proxy": proxy_url }))
+        .send()
+        .await
+        .map_err(|e| format!("Extractor offline or unreachable: {}", e))?;
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Media extraction failed: {}", body));
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resolve_playlist(url: String, proxy_url: Option<String>) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post("http://127.0.0.1:17890/resolve-playlist")
+        .json(&json!({ "url": url, "proxy": proxy_url }))
+        .send()
+        .await
+        .map_err(|e| format!("Extractor offline or unreachable: {}", e))?;
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Playlist extraction failed: {}", body));
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn select_media_format(
+    url: String,
+    max_height: i32,
+    preferred_codec: String,
+    audio_pref: String,
+    audio_only: bool,
+    proxy_url: Option<String>,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post("http://127.0.0.1:17890/select-format")
+        .json(&json!({
+            "url": url,
+            "maxHeight": max_height,
+            "preferredCodec": preferred_codec,
+            "audioPref": audio_pref,
+            "audioOnly": audio_only,
+            "proxy": proxy_url
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Extractor offline or unreachable: {}", e))?;
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Format selection failed: {}", body));
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_muxed_download(
+    video_url: String,
+    audio_url: String,
+    filename: String,
+    connections: usize,
+    headers: Option<HashMap<String, String>>,
+    referer: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<Value, String> {
+    rpc_call(json!({
+        "method": "add_muxed",
+        "video_url": video_url,
+        "audio_url": audio_url,
+        "filename": filename,
+        "connections": connections,
+        "headers": headers.unwrap_or_default(),
+        "referer": referer,
+        "proxy_url": proxy_url
+    }))
+    .await
+}
+
+#[tauri::command]
+async fn add_hls_download(
+    url: String,
+    filename: String,
+    headers: Option<HashMap<String, String>>,
+    referer: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<Value, String> {
+    rpc_call(json!({
+        "method": "add_hls",
+        "url": url,
+        "filename": filename,
+        "headers": headers.unwrap_or_default(),
+        "referer": referer,
+        "proxy_url": proxy_url
+    }))
+    .await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -474,6 +588,11 @@ pub fn run() {
             set_speed_limit,
             open_path,
             open_external_url,
+            resolve_media,
+            resolve_playlist,
+            select_media_format,
+            add_muxed_download,
+            add_hls_download,
             updater::check_for_update
         ])
         .build(tauri::generate_context!())

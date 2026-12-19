@@ -194,7 +194,9 @@
       for (const set of sets) {
         const setMime = set.getAttribute("mimeType") || "";
         const setType = set.getAttribute("contentType") || "";
+        if (set.querySelector("SegmentTemplate, SegmentList")) continue;
         for (const rep of Array.from(set.querySelectorAll("Representation"))) {
+          if (rep.querySelector("SegmentTemplate, SegmentList")) continue;
           const base = rep.querySelector("BaseURL")?.textContent?.trim();
           if (!base || !base.startsWith("http")) continue;
           const mime = rep.getAttribute("mimeType") || setMime;
@@ -236,19 +238,27 @@
     }
   }
 
-  function scanInstagramJson(node, found = [], depth = 0) {
+  function getActiveInstagramShortcode() {
+    const m = location.pathname.match(/^\/(?:reel|reels|p|tv)\/([a-zA-Z0-9_-]+)/);
+    return m ? m[1] : null;
+  }
+
+  function scanInstagramJson(node, found = [], depth = 0, activeCode = getActiveInstagramShortcode()) {
     if (!node || typeof node !== "object" || depth > 16) return found;
     if (Array.isArray(node)) {
-      for (const el of node) scanInstagramJson(el, found, depth + 1);
+      for (const el of node) scanInstagramJson(el, found, depth + 1, activeCode);
       return found;
     }
 
-    if (typeof node.video_dash_manifest === "string" && node.video_dash_manifest.includes("<MPD")) {
+    const nodeCode = node.code || node.shortcode || null;
+    const matchesActive = !activeCode || !nodeCode || nodeCode === activeCode;
+
+    if (matchesActive && typeof node.video_dash_manifest === "string" && node.video_dash_manifest.includes("<MPD")) {
       const caption = node.caption?.text?.slice(0, 60) || "instagram_reel";
       found.push(...parseDashXml(node.video_dash_manifest, caption));
     }
 
-    if (Array.isArray(node.video_versions)) {
+    if (matchesActive && Array.isArray(node.video_versions)) {
       const caption = node.caption?.text?.slice(0, 60) || "instagram_video";
       for (const vv of node.video_versions) {
         if (vv?.url) {
@@ -271,7 +281,7 @@
 
     for (const key of Object.keys(node)) {
       if (key === "video_dash_manifest" || key === "video_versions") continue;
-      scanInstagramJson(node[key], found, depth + 1);
+      scanInstagramJson(node[key], found, depth + 1, activeCode);
     }
     return found;
   }
@@ -299,7 +309,7 @@
     if (url.includes("/youtubei/v1/player")) {
       try {
         const items = parseYouTubePlayer(JSON.parse(text));
-        if (items.length) emit("MEDIA", items);
+        if (items.some((i) => (i.height || 0) >= 720)) emit("MEDIA", items);
       } catch {}
       return;
     }
@@ -368,7 +378,7 @@
   function checkGlobals() {
     if (window.ytInitialPlayerResponse) {
       const items = parseYouTubePlayer(window.ytInitialPlayerResponse);
-      if (items.length) emit("MEDIA", items);
+      if (items.some((i) => (i.height || 0) >= 720)) emit("MEDIA", items);
     }
     if (window.__playinfo__) {
       const items = parseBilibiliPlayinfo(window.__playinfo__);

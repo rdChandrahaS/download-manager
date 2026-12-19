@@ -110,6 +110,8 @@ pub enum RpcRequest {
         url: String,
         #[serde(default)]
         proxy_url: Option<String>,
+        #[serde(default)]
+        headers: HashMap<String, String>,
     },
     Pause {
         id: i64,
