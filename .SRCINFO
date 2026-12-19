@@ -1,0 +1,19 @@
+pkgbase = download-manager-bin
+	pkgdesc = High-speed multi-connection download manager with browser integration and playlist support
+	pkgver = 4.0.1
+	pkgrel = 1
+	url = https://rdchandrahas.github.io/download-manager/
+	arch = x86_64
+	license = MIT
+	depends = webkit2gtk-4.1
+	depends = gtk3
+	depends = libayatana-appindicator
+	depends = ffmpeg
+	depends = openssl
+	provides = download-manager
+	conflicts = download-manager
+	options = !strip
+	source = download-manager-bin-4.0.1.deb::https://github.com/rdChandrahaS/download-manager/releases/download/v4.0.1/<exact-deb-filename>
+	sha256sums = <sha256>
+
+pkgname = download-manager-bin

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { AppSettings } from "./settingsStore";
 import { UpdateBanner } from "./UpdateBanner";
+import { defaultMediaService } from "../services/mediaService";
 
 type SettingsTab =
   | "general"
