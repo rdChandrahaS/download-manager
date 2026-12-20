@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Download Manager — Media & File Catcher",
-  "version": "4.0.1",
+  "version": "4.0.2",
   "description": "High-speed runtime video, audio, and file-extension catcher for Download Manager on YouTube, Instagram, Bilibili, and any website.",
   "permissions": [
     "webRequest",

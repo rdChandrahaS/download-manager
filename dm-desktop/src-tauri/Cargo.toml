@@ -1,6 +1,6 @@
 [package]
 name = "dm-desktop"
-version = "4.0.1"
+version = "4.0.2"
 description = "Download Manager — Cross-platform high-speed multi-connection desktop download manager"
 authors = ["rdchandrahas"]
 license = "MIT"

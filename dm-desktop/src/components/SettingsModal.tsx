@@ -505,7 +505,7 @@ export function SettingsModal({
             <>
               <div className="setup-row">
                 <div>
-                  <strong>Download Manager v4.0.1</strong>
+                  <strong>Download Manager v4.0.2</strong>
                   <div className="inspector-sub">
                     Licensed under MIT License · Powered by Rust, Tauri v2, React &amp; yt-dlp
                   </div>

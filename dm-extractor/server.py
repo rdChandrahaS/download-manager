@@ -15,7 +15,7 @@ from extractor_interface import (
     YtDlpExtractor,
 )
 
-app = FastAPI(title="Download Manager Extractor", version="4.0.1")
+app = FastAPI(title="Download Manager Extractor", version="4.0.2")
 
 app.add_middleware(
     CORSMiddleware,
