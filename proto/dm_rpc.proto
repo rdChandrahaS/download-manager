@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package dm.rpc.v1;
+
+// Extensible microservice RPC envelope over Unix Socket / Named Pipe.
+// Binary wire framing: [0x50 ('P') magic byte] + [u32 big-endian length] + [Protobuf bytes]
+message RpcEnvelope {
+  string method = 1;
+  bytes payload_json = 2;
+  uint64 request_id = 3;
+}
+
+message RpcReply {
+  bool ok = 1;
+  bytes payload_json = 2;
+  string error = 3;
+  uint64 request_id = 4;
+}
+
+// Strongly-typed binary telemetry message for high-frequency 500ms live progress updates
+message SegmentSnapshotProto {
+  int64 id = 1;
+  uint64 start = 2;
+  uint64 end = 3;
+  uint64 current = 4;
+  string state = 5;
+}
+
+message TaskProgressProto {
+  int64 download_id = 1;
+  string filepath = 2;
+  string status = 3;
+  uint64 downloaded_bytes = 4;
+  bool has_total_size = 5;
+  uint64 total_size = 6;
+  uint64 speed_bps = 7;
+  bool has_eta_secs = 8;
+  uint64 eta_secs = 9;
+  uint32 streaming_conns = 10;
+  uint32 connecting_conns = 11;
+  uint32 max_conns = 12;
+  repeated SegmentSnapshotProto segments = 13;
+}

@@ -1,5 +1,8 @@
 mod daemon;
 mod db;
+mod di;
+mod handlers;
+mod proto;
 mod engine;
 mod http_client;
 mod ipc;
@@ -429,6 +432,7 @@ fn print_response(resp: RpcResponse) -> Result<()> {
         } => {
             println!("Found {} files across {} pages", files.len(), pages_scanned);
         }
+        RpcResponse::Data { data } => println!("{}", serde_json::to_string_pretty(&data)?),
         RpcResponse::Error { message } => return Err(anyhow!("{}", message)),
         RpcResponse::Progress(_) | RpcResponse::ResolvedMedia { .. } => {}
     }

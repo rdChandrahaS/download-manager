@@ -198,31 +198,45 @@ export function InspectorPanel({
 
       {!collapsed && tab === "streams" && (
         <>
-          {live && live.segments.length > 0 ? (
+          {live || isDownloading ? (
             <>
               <div className="inspector-metrics-row">
                 <div className="inspector-stats">
                   <span>
                     Streams:{" "}
                     <b>
-                      {live.streaming_conns}/{live.max_conns}
+                      {live ? `${live.streaming_conns}/${live.max_conns}` : "1/1"}
                     </b>
-                    {live.connecting_conns > 0 && ` (+${live.connecting_conns} conn)`}
+                    {live && live.connecting_conns > 0 && ` (+${live.connecting_conns} conn)`}
                   </span>
                   <span>
-                    Splits: <b>{live.segments.length}</b>
+                    Mode:{" "}
+                    <b>
+                      {live && live.segments.length > 0
+                        ? `${live.segments.length} Splits`
+                        : "Live Stream"}
+                    </b>
                   </span>
                   <span>
                     Transferred:{" "}
                     <b>
-                      {formatBytes(live.downloaded_bytes)} / {formatBytes(live.total_size)}
+                      {formatBytes(live?.downloaded_bytes ?? task.downloaded_bytes)} /{" "}
+                      {(live?.total_size ?? task.total_size) && (live?.total_size ?? task.total_size)! > 0
+                        ? formatBytes(live?.total_size ?? task.total_size)
+                        : "?"}
                     </b>
                   </span>
                   <span>
-                    Speed: <b>{formatBytes(live.speed_bps)}/s</b>
+                    Speed: <b className="speed-live-val">{formatBytes(live?.speed_bps ?? 0)}/s</b>
                   </span>
                   <span>
-                    ETA: <b>{formatEta(live.eta_secs)}</b>
+                    ETA:{" "}
+                    <b>
+                      {formatEta(
+                        live?.eta_secs,
+                        !((live?.total_size ?? task.total_size) && (live?.total_size ?? task.total_size)! > 0)
+                      )}
+                    </b>
                   </span>
                 </div>
 
@@ -256,22 +270,36 @@ export function InspectorPanel({
                 </div>
               </div>
 
-              {renderSegmentBar(live)}
+              {live && live.segments.length > 0 ? (
+                <>
+                  {renderSegmentBar(live)}
 
-              <div className="seg-chips">
-                {live.segments.map((seg, i) => {
-                  const len = Math.max(1, seg.end - seg.start + 1);
-                  const got = Math.min(len, Math.max(0, seg.current - seg.start));
-                  const spct = ((got / len) * 100).toFixed(0);
-                  return (
-                    <div key={seg.id} className={`seg-chip state-${seg.state}`}>
-                      <span>#{i + 1}</span>
-                      <span>{spct}%</span>
-                      <span className="seg-state-lbl">{seg.state}</span>
-                    </div>
-                  );
-                })}
-              </div>
+                  <div className="seg-chips">
+                    {live.segments.map((seg, i) => {
+                      const len = Math.max(1, seg.end - seg.start + 1);
+                      const got = Math.min(len, Math.max(0, seg.current - seg.start));
+                      const spct = ((got / len) * 100).toFixed(0);
+                      return (
+                        <div key={seg.id} className={`seg-chip state-${seg.state}`}>
+                          <span>#{i + 1}</span>
+                          <span>{spct}%</span>
+                          <span className="seg-state-lbl">{seg.state}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : (
+                <div className="inspector-url-row">
+                  <span className="inspector-empty">
+                    Stream URL: <span className="mono">{task.url}</span>
+                  </span>
+                  <button type="button" className="btn small" onClick={handleCopy}>
+                    {copied ? <Check size={12} /> : <Copy size={12} />}
+                    {copied ? "Copied" : "Copy URL"}
+                  </button>
+                </div>
+              )}
             </>
           ) : (
             <div className="inspector-url-row">
@@ -307,7 +335,9 @@ export function InspectorPanel({
             <span className="detail-label">Downloaded / Total</span>
             <span className="mono">
               {formatBytes(live?.downloaded_bytes ?? task.downloaded_bytes)} /{" "}
-              {formatBytes(live?.total_size ?? task.total_size)}
+              {(live?.total_size ?? task.total_size) && (live?.total_size ?? task.total_size)! > 0
+                ? formatBytes(live?.total_size ?? task.total_size)
+                : "?"}
             </span>
           </div>
           {task.referer && (

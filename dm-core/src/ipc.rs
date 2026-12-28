@@ -164,6 +164,9 @@ pub enum RpcResponse {
         pages_scanned: usize,
     },
     Progress(TaskProgress),
+    Data {
+        data: serde_json::Value,
+    },
     Error {
         message: String,
     },

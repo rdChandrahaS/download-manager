@@ -21,7 +21,7 @@ export function getFileCategory(filepath: string): CategoryKey {
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined) return "Unknown";
+  if (bytes === null || bytes === undefined || Number.isNaN(bytes)) return "?";
   const units = ["B", "KB", "MB", "GB", "TB"];
   let val = bytes;
   let i = 0;
@@ -32,8 +32,8 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${val.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
 }
 
-export function formatEta(secs: number | null | undefined): string {
-  if (!secs || secs <= 0) return "--";
+export function formatEta(secs: number | null | undefined, unknownTotal = false): string {
+  if (!secs || secs <= 0) return unknownTotal ? "?" : "--";
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
   const s = secs % 60;

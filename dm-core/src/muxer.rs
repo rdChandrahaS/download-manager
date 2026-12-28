@@ -1,11 +1,22 @@
 use crate::ipc::ResolvedFormat;
+use crate::models::{DownloadStatus, TaskProgress};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsOutcome {
+    Completed,
+    Cancelled,
+}
 
 #[derive(Deserialize)]
 struct ExtractorResponse {
@@ -86,13 +97,85 @@ pub async fn mux_video_audio(
     Ok(())
 }
 
-/// Captures an HLS (.m3u8) stream losslessly while preserving Cookie, Referer, and User-Agent.
+/// Measures total bytes written so far for an HLS/DASH output file and any sibling .part/fragment files.
+fn measure_output_bytes(output_path: &Path) -> u64 {
+    let mut total = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    let Some(parent) = output_path.parent() else {
+        return total;
+    };
+    let base_name = output_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if base_name.is_empty() && stem.is_empty() {
+        return total;
+    }
+    let stem_frag_prefix = format!("{}.f", stem);
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p == output_path {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                let is_related = (!base_name.is_empty() && name.starts_with(base_name))
+                    || (!stem.is_empty() && name.starts_with(&stem_frag_prefix));
+                if is_related && !name.ends_with(".ytdl") {
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_file() {
+                            total = total.saturating_add(meta.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn emit_hls_progress(
+    event_tx: &broadcast::Sender<TaskProgress>,
+    task_id: i64,
+    filepath: &str,
+    downloaded_bytes: u64,
+    speed_bps: u64,
+    connecting: bool,
+) {
+    let _ = event_tx.send(TaskProgress {
+        download_id: task_id,
+        filepath: filepath.to_string(),
+        status: DownloadStatus::Downloading,
+        downloaded_bytes,
+        total_size: None,
+        speed_bps,
+        eta_secs: None,
+        streaming_conns: if connecting { 0 } else { 1 },
+        connecting_conns: if connecting { 1 } else { 0 },
+        max_conns: 1,
+        segments: vec![],
+    });
+}
+
+/// Captures an HLS (.m3u8) or DASH (.mpd) stream losslessly with live speed/byte telemetry,
+/// clean cancellation, and HTTP/SOCKS5 manual proxy support.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_hls(
+    task_id: i64,
     playlist_url: &str,
     output_path: &Path,
     headers: &HashMap<String, String>,
     referer: Option<&str>,
-) -> Result<()> {
+    proxy_url: Option<&str>,
+    cancel: CancellationToken,
+    event_tx: broadcast::Sender<TaskProgress>,
+) -> Result<HlsOutcome> {
+    let filepath_str = output_path.to_string_lossy().to_string();
+    emit_hls_progress(&event_tx, task_id, &filepath_str, 0, 0, true);
+
     let mut header_blob = String::new();
     let mut user_agent =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -111,21 +194,39 @@ pub async fn download_hls(
         }
     }
 
-    let mut cmd = Command::new("ffmpeg");
-    cmd.arg("-y")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-user_agent")
-        .arg(&user_agent);
-
-    if !header_blob.is_empty() {
-        cmd.arg("-headers").arg(&header_blob);
-    }
-
+    let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    let is_socks_proxy = clean_proxy
+        .map(|p| p.to_lowercase().starts_with("socks"))
+        .unwrap_or(false);
     let is_dash = playlist_url.to_lowercase().contains(".mpd");
-    if !is_dash {
-        if let Ok(status) = cmd
-            .arg("-protocol_whitelist")
+
+    // Try fast lossless ffmpeg remux for HLS unless DASH or SOCKS5 proxy (yt-dlp handles SOCKS5 & DASH natively)
+    if !is_dash && !is_socks_proxy {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-y")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-nostats")
+            .arg("-progress")
+            .arg("pipe:1")
+            .arg("-user_agent")
+            .arg(&user_agent);
+
+        if let Some(proxy) = clean_proxy {
+            cmd.arg("-http_proxy").arg(proxy);
+            cmd.env("http_proxy", proxy)
+                .env("https_proxy", proxy)
+                .env("HTTP_PROXY", proxy)
+                .env("HTTPS_PROXY", proxy)
+                .env("ALL_PROXY", proxy)
+                .env("all_proxy", proxy);
+        }
+
+        if !header_blob.is_empty() {
+            cmd.arg("-headers").arg(&header_blob);
+        }
+
+        cmd.arg("-protocol_whitelist")
             .arg("file,http,https,tcp,tls,crypto")
             .arg("-i")
             .arg(playlist_url)
@@ -134,19 +235,88 @@ pub async fn download_hls(
             .arg("-movflags")
             .arg("+faststart")
             .arg(output_path)
-            .status()
-            .await
-        {
-            if status.success() {
-                return Ok(());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        if let Ok(mut child) = cmd.spawn() {
+            let mut reader = child.stdout.take().map(|out| BufReader::new(out).lines());
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            let mut last_tick = Instant::now();
+            let mut last_bytes = 0u64;
+            let mut reported_bytes = 0u64;
+            let mut smooth_speed = 0.0f64;
+
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Ok(HlsOutcome::Cancelled);
+                    }
+                    line_res = async {
+                        match reader.as_mut() {
+                            Some(r) => r.next_line().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match line_res {
+                            Ok(Some(line)) => {
+                                if let Some(val) = line.strip_prefix("total_size=") {
+                                    if let Ok(n) = val.trim().parse::<u64>() {
+                                        reported_bytes = reported_bytes.max(n);
+                                    }
+                                }
+                            }
+                            Ok(None) | Err(_) => {
+                                reader = None;
+                            }
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let disk_bytes = measure_output_bytes(output_path);
+                        let cur_bytes = reported_bytes.max(disk_bytes);
+                        let dt = last_tick.elapsed().as_secs_f64().max(0.05);
+                        let delta = cur_bytes.saturating_sub(last_bytes);
+                        let inst = delta as f64 / dt;
+                        smooth_speed = if smooth_speed == 0.0 {
+                            inst
+                        } else {
+                            smooth_speed * 0.45 + inst * 0.55
+                        };
+                        last_bytes = cur_bytes;
+                        last_tick = Instant::now();
+                        emit_hls_progress(
+                            &event_tx,
+                            task_id,
+                            &filepath_str,
+                            cur_bytes,
+                            smooth_speed as u64,
+                            false,
+                        );
+                    }
+                    status_res = child.wait() => {
+                        if let Ok(status) = status_res {
+                            if status.success() {
+                                return Ok(HlsOutcome::Completed);
+                            }
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
 
-    // Parallel chunk download + join/mux fallback via yt-dlp (handles DASH .mpd and multi-track HLS)
-    let mut ydl = Command::new("yt-dlp");
+    if cancel.is_cancelled() {
+        return Ok(HlsOutcome::Cancelled);
+    }
+
+    // Parallel chunk download + join/mux fallback via yt-dlp (handles DASH .mpd, SOCKS5, and multi-track HLS)
+    let ytdlp_bin = find_ytdlp_binary();
+    let mut ydl = Command::new(&ytdlp_bin);
     ydl.args([
         "-4",
+        "--newline",
         "--no-warnings",
         "--concurrent-fragments",
         "8",
@@ -158,6 +328,10 @@ pub async fn download_hls(
     ])
     .arg(output_path);
 
+    if let Some(proxy) = clean_proxy {
+        ydl.args(["--proxy", proxy]);
+    }
+
     ydl.args(["--user-agent", &user_agent]);
     if let Some(ref_url) = referer {
         ydl.args(["--referer", ref_url]);
@@ -167,17 +341,57 @@ pub async fn download_hls(
             ydl.args(["--add-header", &format!("{}: {}", k, v)]);
         }
     }
-    ydl.arg(playlist_url);
+    ydl.arg(playlist_url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
-    let ydl_status = ydl
-        .status()
-        .await
-        .context("Failed to execute ffmpeg/yt-dlp for chunked HLS/DASH stream")?;
+    let mut child = ydl
+        .spawn()
+        .with_context(|| format!("Failed to execute {} for chunked HLS/DASH stream", ytdlp_bin.display()))?;
 
-    if !ydl_status.success() {
-        return Err(anyhow!("Chunked HLS/DASH download failed with status {}", ydl_status));
+    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+    let mut last_tick = Instant::now();
+    let mut last_bytes = measure_output_bytes(output_path);
+    let mut smooth_speed = 0.0f64;
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(HlsOutcome::Cancelled);
+            }
+            _ = ticker.tick() => {
+                let cur_bytes = measure_output_bytes(output_path);
+                let dt = last_tick.elapsed().as_secs_f64().max(0.05);
+                let delta = cur_bytes.saturating_sub(last_bytes);
+                let inst = delta as f64 / dt;
+                smooth_speed = if smooth_speed == 0.0 {
+                    inst
+                } else {
+                    smooth_speed * 0.45 + inst * 0.55
+                };
+                last_bytes = cur_bytes;
+                last_tick = Instant::now();
+                emit_hls_progress(
+                    &event_tx,
+                    task_id,
+                    &filepath_str,
+                    cur_bytes,
+                    smooth_speed as u64,
+                    false,
+                );
+            }
+            status_res = child.wait() => {
+                let ydl_status = status_res
+                    .context("Failed waiting for yt-dlp chunked HLS/DASH process")?;
+                if !ydl_status.success() {
+                    return Err(anyhow!("Chunked HLS/DASH download failed with status {}", ydl_status));
+                }
+                return Ok(HlsOutcome::Completed);
+            }
+        }
     }
-    Ok(())
 }
 
 async fn resolve_with_ytdlp_fallback(

@@ -1,7 +1,7 @@
-import type { RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import {
-  ArrowDownToLine,
   CalendarClock,
+  Check,
   CheckCheck,
   Coffee,
   FolderOpen,
@@ -9,20 +9,21 @@ import {
   Globe,
   Link2,
   ListPlus,
-  Moon,
   OctagonX,
+  Palette,
   Pause,
   Play,
   Plus,
   RefreshCw,
   Search,
   Settings,
-  Sun,
   Trash2,
   X,
 } from "lucide-react";
 import type { TaskSummary } from "../types/download";
 import { formatBytes } from "../utils/format";
+import { THEME_OPTIONS, type AppTheme } from "./settingsStore";
+import { FEATURE_PLUGINS } from "../features/registry";
 import { UpdateBanner } from "./UpdateBanner";
 
 interface ToolbarProps {
@@ -35,13 +36,13 @@ interface ToolbarProps {
   globalLimit: string;
   search: string;
   searchInputRef?: RefObject<HTMLInputElement | null>;
-  theme: "dark" | "light";
+  theme: AppTheme;
   updateOwner: string;
   updateRepo: string;
   onGlobalLimitChange: (val: string) => void;
   onApplyGlobalLimit: () => void;
   onSearchChange: (val: string) => void;
-  onToggleTheme: () => void;
+  onSelectTheme: (theme: AppTheme) => void;
   onOpenAdd: () => void;
   onResumeSelected: () => void;
   onPauseSelected: () => void;
@@ -56,6 +57,7 @@ interface ToolbarProps {
   onRefreshList: () => void;
   onOpenSettings: () => void;
   onOpenSupport: () => void;
+  onOpenPlugin: (pluginId: string) => void;
   onNotify: (text: string, isError?: boolean) => void;
 }
 
@@ -75,7 +77,7 @@ export function Toolbar({
   onGlobalLimitChange,
   onApplyGlobalLimit,
   onSearchChange,
-  onToggleTheme,
+  onSelectTheme,
   onOpenAdd,
   onResumeSelected,
   onPauseSelected,
@@ -90,8 +92,25 @@ export function Toolbar({
   onRefreshList,
   onOpenSettings,
   onOpenSupport,
+  onOpenPlugin,
   onNotify,
 }: ToolbarProps) {
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const themeMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!themeMenuOpen) return;
+    function handleOutside(e: MouseEvent) {
+      if (themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+        setThemeMenuOpen(false);
+      }
+    }
+    window.addEventListener("mousedown", handleOutside);
+    return () => window.removeEventListener("mousedown", handleOutside);
+  }, [themeMenuOpen]);
+
+  const currentThemeMeta = THEME_OPTIONS.find((t) => t.id === theme) ?? THEME_OPTIONS[0];
+
   const canResume =
     !!selectedTask &&
     selectedTask.status !== "DOWNLOADING" &&
@@ -103,7 +122,22 @@ export function Toolbar({
       <div className="brand-bar">
         <div className="brand-left">
           <div className="brand-logo" aria-hidden="true">
-            <ArrowDownToLine size={16} strokeWidth={2.4} />
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path
+                d="M12 3v10.5m0 0l-4.2-4.2M12 13.5l4.2-4.2"
+                stroke="currentColor"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M4.5 16.5v1.8A2.2 2.2 0 0 0 6.7 20.5h10.6a2.2 2.2 0 0 0 2.2-2.2v-1.8"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+              />
+              <circle cx="19" cy="5" r="2.2" fill="#38bdf8" />
+            </svg>
           </div>
           <div className="brand-text">
             <span className="brand-title">Download Manager</span>
@@ -132,14 +166,61 @@ export function Toolbar({
             <Coffee size={13} />
             <span>Buy a Coffee</span>
           </button>
-          <button
-            type="button"
-            className="btn icon-only"
-            onClick={onToggleTheme}
-            title={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
-          >
-            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-          </button>
+          <div className="theme-picker-wrap" ref={themeMenuRef}>
+            <button
+              type="button"
+              className="btn theme-trigger-btn"
+              onClick={() => setThemeMenuOpen((o) => !o)}
+              title={`Theme: ${currentThemeMeta.label} — Click to switch`}
+            >
+              <Palette size={14} />
+              <span
+                className="theme-dot-badge"
+                style={{ background: currentThemeMeta.accent }}
+              />
+              <span>{currentThemeMeta.label}</span>
+            </button>
+
+            {themeMenuOpen && (
+              <div className="theme-popover" role="menu">
+                <div className="theme-popover-head">Appearance Theme</div>
+                {THEME_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`theme-option ${opt.id === theme ? "active" : ""}`}
+                    onClick={() => {
+                      onSelectTheme(opt.id);
+                      setThemeMenuOpen(false);
+                    }}
+                  >
+                    <span className="theme-swatch-dots" aria-hidden="true">
+                      <span style={{ background: opt.bg }} />
+                      <span style={{ background: opt.panel }} />
+                      <span style={{ background: opt.accent }} />
+                    </span>
+                    <span className="theme-opt-label">{opt.label}</span>
+                    {opt.id === theme && <Check size={13} className="theme-check" />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          {FEATURE_PLUGINS.filter((p) => p.slot === "brand").map((plugin) => {
+            const Icon = plugin.icon;
+            return (
+              <button
+                key={plugin.id}
+                type="button"
+                className="btn"
+                onClick={() => onOpenPlugin(plugin.id)}
+                title={plugin.tooltip}
+              >
+                <Icon size={14} />
+                <span>{plugin.label}</span>
+              </button>
+            );
+          })}
           <button
             type="button"
             className="btn"
@@ -222,6 +303,28 @@ export function Toolbar({
               {queuedCount > 0 && <span className="mini-badge">{queuedCount}</span>}
             </button>
           </div>
+
+          {FEATURE_PLUGINS.some((p) => p.slot === "toolbar") && (
+            <>
+              <span className="v-sep" />
+              <div className="btn-group">
+                {FEATURE_PLUGINS.filter((p) => p.slot === "toolbar").map((plugin) => {
+                  const Icon = plugin.icon;
+                  return (
+                    <button
+                      key={plugin.id}
+                      type="button"
+                      className="btn"
+                      onClick={() => onOpenPlugin(plugin.id)}
+                      title={plugin.tooltip}
+                    >
+                      <Icon size={14} /> {plugin.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
 
           <span className="v-sep" />
 

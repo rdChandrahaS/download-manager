@@ -15,7 +15,7 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import type { AppSettings } from "./settingsStore";
+import { THEME_OPTIONS, type AppSettings } from "./settingsStore";
 import { UpdateBanner } from "./UpdateBanner";
 import { defaultMediaService } from "../services/mediaService";
 
@@ -154,6 +154,26 @@ export function SettingsModal({
                 />
                 <span>Monitor clipboard for downloadable URLs</span>
               </label>
+
+              <div className="settings-group">
+                <div className="settings-group-title">Appearance Theme:</div>
+                <div className="theme-cards-grid">
+                  {THEME_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`theme-card ${draft.theme === opt.id ? "active" : ""}`}
+                      onClick={() => setDraft({ ...draft, theme: opt.id })}
+                    >
+                      <span className="theme-card-preview" style={{ background: opt.bg }}>
+                        <span className="theme-card-bar" style={{ background: opt.panel }} />
+                        <span className="theme-card-accent" style={{ background: opt.accent }} />
+                      </span>
+                      <span className="theme-card-name">{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               <div className="settings-group">
                 <div className="settings-group-title">Capture downloads from browsers:</div>
@@ -416,6 +436,9 @@ export function SettingsModal({
                   </div>
                 </>
               )}
+              <div className="inspector-sub" style={{ whiteSpace: "normal", overflow: "visible", marginTop: 8 }}>
+                Manual HTTP/HTTPS and SOCKS5 proxies route Direct files, Muxed streams, Batch/Queued downloads, HLS/DASH streams, and Media Extractor lookups.
+              </div>
             </>
           )}
 
@@ -505,7 +528,7 @@ export function SettingsModal({
             <>
               <div className="setup-row">
                 <div>
-                  <strong>Download Manager v4.0.2</strong>
+                  <strong>Download Manager v5.0.0</strong>
                   <div className="inspector-sub">
                     Licensed under MIT License · Powered by Rust, Tauri v2, React &amp; yt-dlp
                   </div>

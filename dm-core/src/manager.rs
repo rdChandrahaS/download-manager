@@ -36,6 +36,7 @@ pub struct DownloadManager {
     queue_running: Arc<AtomicBool>,
     queue_did_work: Arc<AtomicBool>,
     proxy_url: Option<String>,
+    queue_proxy: Arc<Mutex<Option<String>>>,
 }
 
 impl DownloadManager {
@@ -56,6 +57,7 @@ impl DownloadManager {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_did_work: Arc::new(AtomicBool::new(false)),
             proxy_url: None,
+            queue_proxy: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -237,9 +239,11 @@ impl DownloadManager {
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
 
+            let q_proxy = self.queue_proxy.lock().await.clone();
+            let eff_proxy = self.effective_proxy(q_proxy.as_deref());
             match self
                 .engine
-                .probe(&task.url, &headers, task.referer.as_deref(), self.proxy_url.as_deref()).await
+                .probe(&task.url, &headers, task.referer.as_deref(), eff_proxy).await
             {
                 Ok(info) => {
                     let safe = muxer::sanitize_keep_ext(&info.filename);
@@ -273,8 +277,9 @@ impl DownloadManager {
             }
         }
 
+        let q_proxy = self.queue_proxy.lock().await.clone();
         self.db.set_status(id, DownloadStatus::Downloading)?;
-        let _ = self.spawn_single_task(id, connections.max(1), 0, None).await?;
+        let _ = self.spawn_single_task(id, connections.max(1), 0, q_proxy).await?;
         Ok(())
     }
 
@@ -322,7 +327,9 @@ impl DownloadManager {
         start_immediately: bool,
         proxy_url: Option<String>,
     ) -> Result<RpcResponse> {
-        let _active_proxy = self.effective_proxy(proxy_url.as_deref());
+        if let Some(p) = proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            *self.queue_proxy.lock().await = Some(p.to_string());
+        }
         let urls = batch::expand_batch_pattern(&pattern_or_urls);
         if urls.is_empty() {
             return Err(anyhow!("No valid http/https URLs found in batch input"));
@@ -1013,44 +1020,57 @@ impl DownloadManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn add_hls(
+    async fn spawn_hls_task(
         &self,
+        task_id: i64,
         url: String,
-        output: Option<String>,
-        filename: String,
+        final_path: PathBuf,
         headers: HashMap<String, String>,
         referer: Option<String>,
         proxy_url: Option<String>,
-    ) -> Result<RpcResponse> {
-        let _active_proxy = self.effective_proxy(proxy_url.as_deref());
-        let safe_name = muxer::sanitize_filename(&filename, "mp4");
-        let dl_dir = Self::resolve_target_dir(output, &safe_name);
-        let final_path = Self::unique_filepath(&dl_dir, &safe_name);
-        let task_id = self.db.create_download(
-            &url,
-            &final_path.to_string_lossy(),
-            None,
-            false,
-            None,
-            referer.as_deref(),
-            None,
-            false,
-            None,
-        )?;
+    ) -> Result<()> {
+        let active_proxy = self.effective_proxy(proxy_url.as_deref()).map(str::to_string);
+        let cancel = CancellationToken::new();
+        let limiter = RateLimiter::new(0);
+        let (done_tx, done_rx) = watch::channel(false);
+
+        {
+            let mut active = self.active.lock().await;
+            active.insert(
+                task_id,
+                ActiveTask {
+                    cancel: cancel.clone(),
+                    limiter,
+                    done_rx,
+                },
+            );
+        }
 
         let db = self.db.clone();
         let event_tx = self.progress_tx.clone();
-        let path_clone = final_path.clone();
+        let active_map = self.active.clone();
 
         tokio::spawn(async move {
-            match muxer::download_hls(&url, &path_clone, &headers, referer.as_deref()).await {
-                Ok(()) => {
-                    let size = std::fs::metadata(&path_clone).ok().map(|m| m.len());
+            let path_str = final_path.to_string_lossy().to_string();
+            match muxer::download_hls(
+                task_id,
+                &url,
+                &final_path,
+                &headers,
+                referer.as_deref(),
+                active_proxy.as_deref(),
+                cancel.clone(),
+                event_tx.clone(),
+            )
+            .await
+            {
+                Ok(muxer::HlsOutcome::Completed) => {
+                    let size = std::fs::metadata(&final_path).ok().map(|m| m.len());
                     let _ = db.update_total_size(task_id, size);
                     let _ = db.set_status(task_id, DownloadStatus::Completed);
                     let _ = event_tx.send(TaskProgress {
                         download_id: task_id,
-                        filepath: path_clone.to_string_lossy().to_string(),
+                        filepath: path_str,
                         status: DownloadStatus::Completed,
                         downloaded_bytes: size.unwrap_or(0),
                         total_size: size,
@@ -1061,14 +1081,84 @@ impl DownloadManager {
                         max_conns: 0,
                         segments: vec![],
                     });
-                    println!("HLS capture complete -> {}", path_clone.display());
+                    println!("HLS capture complete -> {}", final_path.display());
+                }
+                Ok(muxer::HlsOutcome::Cancelled) => {
+                    let cur = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+                    let _ = db.set_status(task_id, DownloadStatus::Paused);
+                    let _ = event_tx.send(TaskProgress {
+                        download_id: task_id,
+                        filepath: path_str,
+                        status: DownloadStatus::Paused,
+                        downloaded_bytes: cur,
+                        total_size: None,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        streaming_conns: 0,
+                        connecting_conns: 0,
+                        max_conns: 1,
+                        segments: vec![],
+                    });
                 }
                 Err(e) => {
+                    let cur = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
                     let _ = db.set_status(task_id, DownloadStatus::Failed);
+                    let _ = event_tx.send(TaskProgress {
+                        download_id: task_id,
+                        filepath: path_str,
+                        status: DownloadStatus::Failed,
+                        downloaded_bytes: cur,
+                        total_size: None,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        streaming_conns: 0,
+                        connecting_conns: 0,
+                        max_conns: 1,
+                        segments: vec![],
+                    });
                     eprintln!("HLS capture #{} failed: {:#}", task_id, e);
                 }
             }
+
+            active_map.lock().await.remove(&task_id);
+            let _ = done_tx.send(true);
         });
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_hls(
+        &self,
+        url: String,
+        output: Option<String>,
+        filename: String,
+        headers: HashMap<String, String>,
+        referer: Option<String>,
+        proxy_url: Option<String>,
+    ) -> Result<RpcResponse> {
+        let safe_name = muxer::sanitize_filename(&filename, "mp4");
+        let dl_dir = Self::resolve_target_dir(output, &safe_name);
+        let final_path = Self::unique_filepath(&dl_dir, &safe_name);
+        let headers_json = if headers.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&headers)?)
+        };
+        let task_id = self.db.create_download(
+            &url,
+            &final_path.to_string_lossy(),
+            None,
+            false,
+            None,
+            referer.as_deref(),
+            headers_json.as_deref(),
+            false,
+            None,
+        )?;
+
+        self.spawn_hls_task(task_id, url, final_path.clone(), headers, referer, proxy_url)
+            .await?;
 
         Ok(RpcResponse::TaskCreated {
             id: task_id,
@@ -1133,6 +1223,28 @@ impl DownloadManager {
 
             return Ok(RpcResponse::Ok {
                 message: format!("Resumed muxed task #{} ({})", id, task.filepath),
+            });
+        }
+
+        let url_lower = task.url.to_lowercase();
+        if url_lower.contains(".m3u8") || url_lower.contains(".mpd") {
+            let headers: HashMap<String, String> = task
+                .headers_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            self.db.set_status(id, DownloadStatus::Downloading)?;
+            self.spawn_hls_task(
+                id,
+                task.url.clone(),
+                PathBuf::from(&task.filepath),
+                headers,
+                task.referer.clone(),
+                proxy_url.clone(),
+            )
+            .await?;
+            return Ok(RpcResponse::Ok {
+                message: format!("Resumed HLS/DASH task #{} ({})", id, task.filepath),
             });
         }
 

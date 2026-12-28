@@ -1,9 +1,15 @@
 use crate::db::Database;
-use crate::ipc::{RpcRequest, RpcResponse};
+use crate::di::AppContext;
+use crate::handlers;
+use crate::ipc::RpcResponse;
 use crate::manager::DownloadManager;
-use crate::tools::grabber;
+use crate::proto::{
+    read_proto_frame, write_proto_frame, RpcEnvelope, RpcReply, TaskProgressProto, PROTO_MAGIC,
+};
 use anyhow::Result;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use serde_json::Value;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 #[cfg(unix)]
 use crate::ipc::default_socket_path;
@@ -24,17 +30,24 @@ pub async fn run_daemon(force_ipv4: bool, global_limit_kbps: u64) -> Result<()> 
     let manager = DownloadManager::new(db, force_ipv4, global_limit_kbps)?;
     manager.start_scheduler_loop();
 
+    let services = Arc::new(handlers::build_default_registry());
+    let ctx = AppContext {
+        manager: manager.clone(),
+        force_ipv4,
+        services,
+    };
+
     #[cfg(unix)]
-    run_unix_daemon(manager, force_ipv4).await?;
+    run_unix_daemon(ctx).await?;
 
     #[cfg(windows)]
-    run_windows_daemon(manager, force_ipv4).await?;
+    run_windows_daemon(ctx).await?;
 
     Ok(())
 }
 
 #[cfg(unix)]
-async fn run_unix_daemon(manager: DownloadManager, force_ipv4: bool) -> Result<()> {
+async fn run_unix_daemon(ctx: AppContext) -> Result<()> {
     let sock_path = default_socket_path()?;
     if sock_path.exists() {
         std::fs::remove_file(&sock_path)?;
@@ -43,7 +56,11 @@ async fn run_unix_daemon(manager: DownloadManager, force_ipv4: bool) -> Result<(
     let listener = UnixListener::bind(&sock_path)?;
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
 
-    println!("dm-core daemon listening on {}", sock_path.display());
+    println!(
+        "dm-core microservice daemon listening on {} (Protobuf v3 + NDJSON, {} handlers)",
+        sock_path.display(),
+        ctx.services.list_capabilities().len()
+    );
 
     let mut sigterm = signal(SignalKind::terminate())?;
 
@@ -60,9 +77,9 @@ async fn run_unix_daemon(manager: DownloadManager, force_ipv4: bool) -> Result<(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
-                        let mgr = manager.clone();
+                        let c = ctx.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_client(stream, mgr, force_ipv4).await {
+                            if let Err(e) = handle_client(stream, c).await {
                                 eprintln!("IPC client error: {}", e);
                             }
                         });
@@ -73,20 +90,23 @@ async fn run_unix_daemon(manager: DownloadManager, force_ipv4: bool) -> Result<(
         }
     }
 
-    manager.shutdown_all().await;
+    ctx.manager.shutdown_all().await;
     let _ = std::fs::remove_file(&sock_path);
     println!("dm-core daemon stopped cleanly.");
     Ok(())
 }
 
 #[cfg(windows)]
-async fn run_windows_daemon(manager: DownloadManager, force_ipv4: bool) -> Result<()> {
+async fn run_windows_daemon(ctx: AppContext) -> Result<()> {
     let pipe_name = default_pipe_name();
     let mut server: NamedPipeServer = ServerOptions::new()
         .first_pipe_instance(true)
         .create(pipe_name)?;
 
-    println!("dm-core daemon listening on {}", pipe_name);
+    println!(
+        "dm-core microservice daemon listening on {} (Protobuf v3 + NDJSON)",
+        pipe_name
+    );
 
     loop {
         tokio::select! {
@@ -98,11 +118,10 @@ async fn run_windows_daemon(manager: DownloadManager, force_ipv4: bool) -> Resul
                 match connected {
                     Ok(()) => {
                         let client_pipe = server;
-                        // Create the next pipe instance immediately so another client can connect
                         server = ServerOptions::new().create(pipe_name)?;
-                        let mgr = manager.clone();
+                        let c = ctx.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_client(client_pipe, mgr, force_ipv4).await {
+                            if let Err(e) = handle_client(client_pipe, c).await {
                                 eprintln!("IPC client error: {}", e);
                             }
                         });
@@ -116,28 +135,105 @@ async fn run_windows_daemon(manager: DownloadManager, force_ipv4: bool) -> Resul
         }
     }
 
-    manager.shutdown_all().await;
+    ctx.manager.shutdown_all().await;
     println!("dm-core daemon stopped cleanly.");
     Ok(())
 }
 
-async fn handle_client<IO>(stream: IO, manager: DownloadManager, force_ipv4: bool) -> Result<()>
+async fn handle_client<IO>(stream: IO, ctx: AppContext) -> Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
 
-    if reader.read_line(&mut line).await? == 0 {
+    // Sniff first byte: 0x50 ('P') = Binary Protobuf v3 frame, otherwise NDJSON
+    let mut first = [0u8; 1];
+    if read_half.read_exact(&mut first).await.is_err() {
         return Ok(());
     }
 
-    let req: RpcRequest = match serde_json::from_str(&line) {
-        Ok(r) => r,
+    if first[0] == PROTO_MAGIC {
+        handle_proto_client(&mut read_half, &mut write_half, ctx).await
+    } else {
+        handle_json_client(first[0], read_half, &mut write_half, ctx).await
+    }
+}
+
+async fn handle_proto_client<R, W>(
+    read_half: &mut R,
+    write_half: &mut W,
+    ctx: AppContext,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let env: RpcEnvelope = read_proto_frame(read_half).await?;
+
+    if env.method == "subscribe" {
+        let mut rx = ctx.manager.subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(progress) => {
+                    let proto_msg = TaskProgressProto::from(&progress);
+                    if write_proto_frame(write_half, &proto_msg).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        return Ok(());
+    }
+
+    let payload: Value = if env.payload_json.is_empty() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        serde_json::from_slice(&env.payload_json).unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
+    };
+
+    let reply = match ctx.services.dispatch(&env.method, &ctx, payload).await {
+        Ok(resp) => RpcReply {
+            ok: true,
+            payload_json: serde_json::to_vec(&resp).unwrap_or_default(),
+            error: String::new(),
+            request_id: env.request_id,
+        },
+        Err(e) => RpcReply {
+            ok: false,
+            payload_json: Vec::new(),
+            error: format!("{:#}", e),
+            request_id: env.request_id,
+        },
+    };
+
+    write_proto_frame(write_half, &reply).await?;
+    Ok(())
+}
+
+async fn handle_json_client<R, W>(
+    first_byte: u8,
+    read_half: R,
+    write_half: &mut W,
+    ctx: AppContext,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(read_half);
+    let mut rest = String::new();
+    let _ = reader.read_line(&mut rest).await?;
+    let mut line = String::with_capacity(rest.len() + 1);
+    line.push(first_byte as char);
+    line.push_str(&rest);
+
+    let val: Value = match serde_json::from_str(&line) {
+        Ok(v) => v,
         Err(e) => {
             send_json(
-                &mut write_half,
+                write_half,
                 &RpcResponse::Error {
                     message: format!("Invalid JSON request: {}", e),
                 },
@@ -147,12 +243,18 @@ where
         }
     };
 
-    if matches!(req, RpcRequest::Subscribe) {
-        let mut rx = manager.subscribe();
+    let method = val
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if method == "subscribe" {
+        let mut rx = ctx.manager.subscribe();
         loop {
             match rx.recv().await {
                 Ok(progress) => {
-                    if send_json(&mut write_half, &RpcResponse::Progress(progress))
+                    if send_json(write_half, &RpcResponse::Progress(progress))
                         .await
                         .is_err()
                     {
@@ -166,189 +268,14 @@ where
         return Ok(());
     }
 
-    let resp = match req {
-        RpcRequest::Ping => RpcResponse::Ok {
-            message: "pong".into(),
+    let resp = match ctx.services.dispatch(&method, &ctx, val).await {
+        Ok(r) => r,
+        Err(e) => RpcResponse::Error {
+            message: format!("{:#}", e),
         },
-        RpcRequest::Add {
-            url,
-            output,
-            filename,
-            connections,
-            limit_kbps,
-            headers,
-            referer,
-            proxy_url,
-        } => match manager
-            .add_download(url, output, filename, connections, limit_kbps, headers, referer, proxy_url)
-            .await
-        {
-            Ok(resp) => resp,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::AddMuxed {
-            video_url,
-            audio_url,
-            output,
-            filename,
-            connections,
-            headers,
-            referer,
-            proxy_url,
-        } => match manager
-            .add_muxed(video_url, audio_url, output, filename, connections, headers, referer, proxy_url)
-            .await
-        {
-            Ok(resp) => resp,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::AddHls {
-            url,
-            output,
-            filename,
-            headers,
-            referer,
-            proxy_url,
-        } => match manager
-            .add_hls(url, output, filename, headers, referer, proxy_url)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::AddBatch {
-            pattern_or_urls,
-            connections,
-            start_immediately,
-            proxy_url,
-        } => match manager
-            .add_batch(pattern_or_urls, connections, start_immediately, proxy_url)
-            .await
-        {
-            Ok(resp) => resp,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::RefreshUrl {
-            id,
-            new_url,
-            headers,
-            referer,
-            connections,
-            proxy_url,
-        } => match manager
-            .refresh_url(id, new_url, headers, referer, connections, proxy_url)
-            .await
-        {
-            Ok(resp) => resp,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::GetQueueStatus => match manager.get_queue_status().await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::SetQueueConfig { config } => match manager.set_queue_config(config).await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::StartQueue => match manager.start_queue().await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::StopQueue => match manager.stop_queue().await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::SiteGrab {
-            url,
-            max_depth,
-            same_domain,
-            extensions,
-            max_pages,
-            proxy_url,
-        } => match grabber::crawl_site(
-            &url,
-            max_depth,
-            same_domain,
-            &extensions,
-            max_pages,
-            force_ipv4,
-            proxy_url.as_deref(),
-        )
-        .await
-        {
-            Ok((files, pages_scanned)) => RpcResponse::GrabResult {
-                files,
-                pages_scanned,
-            },
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::ResolveMedia { url, proxy_url, headers } => {
-            match crate::muxer::resolve_media(&url, proxy_url.as_deref(), Some(&headers)).await {
-                Ok((title, items)) => RpcResponse::ResolvedMedia { title, items },
-                Err(e) => RpcResponse::Error {
-                    message: format!("{:#}", e),
-                },
-            }
-        }
-        RpcRequest::Pause { id } => match manager.pause(id).await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::Resume {
-            id,
-            connections,
-            limit_kbps,
-            proxy_url,
-        } => match manager.resume(id, connections, limit_kbps, proxy_url).await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::SetLimit { id, limit_kbps } => match manager.set_limit(id, limit_kbps).await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::List => match manager.list().await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::Remove { id, delete_file } => match manager.remove(id, delete_file).await {
-            Ok(r) => r,
-            Err(e) => RpcResponse::Error {
-                message: format!("{:#}", e),
-            },
-        },
-        RpcRequest::Subscribe => unreachable!(),
     };
 
-    send_json(&mut write_half, &resp).await?;
+    send_json(write_half, &resp).await?;
     Ok(())
 }
 

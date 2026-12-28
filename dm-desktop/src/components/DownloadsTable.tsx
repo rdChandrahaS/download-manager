@@ -173,19 +173,21 @@ export function DownloadsTable({
     const live = liveMap[t.id];
     const status = live?.status || t.status;
     const total = live?.total_size ?? t.total_size;
+    const hasKnownTotal = !!total && total > 0;
     const done =
-      status === "COMPLETED" && total
+      status === "COMPLETED" && hasKnownTotal
         ? total
         : live?.downloaded_bytes ?? t.downloaded_bytes;
     const pct =
       status === "COMPLETED"
         ? 100
-        : total && total > 0
+        : hasKnownTotal
         ? Math.min(100, (done / total) * 100)
         : 0;
     const name = basename(t.filepath);
     const isDownloading = status === "DOWNLOADING";
     const isCompleted = status === "COMPLETED";
+    const isUnknownLive = !isCompleted && !hasKnownTotal;
 
     return (
       <tr
@@ -208,29 +210,41 @@ export function DownloadsTable({
           <span className="task-id">#{t.id}</span>
           <span className="fname">{name}</span>
         </td>
-        <td className="mono">{formatBytes(total)}</td>
+        <td className="mono">
+          {isCompleted
+            ? formatBytes(hasKnownTotal ? total : done)
+            : hasKnownTotal
+            ? formatBytes(total)
+            : done > 0
+            ? `${formatBytes(done)} / ?`
+            : "?"}
+        </td>
         <td>
           <div className="prog-cell">
             <div className="prog-track">
               <div
                 className={`prog-fill status-${status.toLowerCase()} ${
-                  isDownloading ? "animated" : ""
+                  isDownloading ? (isUnknownLive ? "indeterminate" : "animated") : ""
                 }`}
-                style={{ width: `${pct}%` }}
+                style={isDownloading && isUnknownLive ? undefined : { width: `${pct}%` }}
               />
             </div>
-            <span className="prog-pct">{pct.toFixed(1)}%</span>
+            <span className="prog-pct">{isUnknownLive ? "?" : `${pct.toFixed(1)}%`}</span>
           </div>
         </td>
         <td>
           <span className={`pill pill-${status.toLowerCase()}`}>{status}</span>
         </td>
         <td className="mono">
-          {isDownloading && live ? `${formatBytes(live.speed_bps)}/s` : "--"}
+          {isDownloading ? (
+            <span className="speed-live-val">{`${formatBytes(live?.speed_bps ?? 0)}/s`}</span>
+          ) : (
+            "--"
+          )}
         </td>
         <td className="eta-action-cell">
           <span className="mono eta-text">
-            {isDownloading && live ? formatEta(live.eta_secs) : "--"}
+            {isDownloading ? formatEta(live?.eta_secs, isUnknownLive) : "--"}
           </span>
           <div className="row-quick-actions" onClick={(e) => e.stopPropagation()}>
             {isDownloading ? (

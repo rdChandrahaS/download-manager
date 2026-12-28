@@ -1,6 +1,6 @@
 # Maintainer: Rajdeep Debnath <your-email@example.com>
 pkgname=download-manager-bin
-pkgver=4.0.1
+pkgver=5.0.0
 pkgrel=1
 pkgdesc="High-speed multi-connection download manager with browser integration and playlist support"
 arch=('x86_64')

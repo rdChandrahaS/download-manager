@@ -657,6 +657,20 @@ impl DownloadEngine {
         let mut last_offset = 0u64;
         let mut paused = false;
 
+        let _ = event_tx.send(TaskProgress {
+            download_id,
+            filepath: filepath.to_string(),
+            status: DownloadStatus::Downloading,
+            downloaded_bytes: 0,
+            total_size,
+            speed_bps: 0,
+            eta_secs: None,
+            streaming_conns: 1,
+            connecting_conns: 0,
+            max_conns: 1,
+            segments: vec![],
+        });
+
         loop {
             let item = tokio::select! {
                 _ = cancel.cancelled() => {
@@ -709,13 +723,20 @@ impl DownloadEngine {
         } else {
             DownloadStatus::Completed
         };
+        let final_total = if status == DownloadStatus::Completed {
+            let sz = total_size.or(Some(offset));
+            let _ = self.db.update_total_size(download_id, sz);
+            sz
+        } else {
+            total_size
+        };
         self.db.set_status(download_id, status.clone())?;
         let _ = event_tx.send(TaskProgress {
             download_id,
             filepath: filepath.to_string(),
             status,
             downloaded_bytes: offset,
-            total_size,
+            total_size: final_total,
             speed_bps: 0,
             eta_secs: None,
             streaming_conns: 0,

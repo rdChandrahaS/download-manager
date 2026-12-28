@@ -131,9 +131,12 @@ fi
 if [ "$BUILD_ONLY" -eq 1 ]; then
   echo ""
   echo "========================================================"
-  echo "  Build Complete! (--build-only)"
-  echo "  Bundles: $BUNDLE_DIR"
+  echo "  Build Complete! (--build-only, nothing installed)"
+  echo "  Bundles directory: $BUNDLE_DIR"
   echo "========================================================"
+  if [ -d "$BUNDLE_DIR" ]; then
+    find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.dmg" -o -name "*.tar.gz" -o -name "SHA256SUMS.txt" \) -exec ls -lh {} + || true
+  fi
   exit 0
 fi
 

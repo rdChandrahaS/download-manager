@@ -10,7 +10,8 @@ import { SiteGrabModal } from "./components/modals/SiteGrabModal";
 import { SupportModal } from "./components/modals/SupportModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { loadSettings, saveSettings, type AppSettings } from "./components/settingsStore";
-import { defaultMediaService } from "./services/mediaService";
+import { useServices } from "./core/serviceContainer";
+import { FEATURE_PLUGINS } from "./features/registry";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
 import { useDownloadEngine } from "./hooks/useDownloadEngine";
@@ -20,6 +21,8 @@ import { basename, formatBytes, getFileCategory } from "./utils/format";
 import "./App.css";
 
 export default function App() {
+  const services = useServices();
+  const [activePluginId, setActivePluginId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [category, setCategory] = useState<CategoryKey>("all");
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -217,7 +220,8 @@ export default function App() {
     grabOpen ||
     setupOpen ||
     supportOpen ||
-    dirPromptOpen;
+    dirPromptOpen ||
+    activePluginId !== null;
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -238,6 +242,7 @@ export default function App() {
         setGrabOpen(false);
         setSetupOpen(false);
         setSupportOpen(false);
+        setActivePluginId(null);
         if (dirPromptOpen) {
           localStorage.setItem("dm_dir_prompt_done", "1");
           setDirPromptOpen(false);
@@ -286,8 +291,8 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [anyModalOpen, selectedTask, pauseTask, resumeTask, removeTask]);
 
-  function toggleTheme() {
-    setSettings((prev) => ({ ...prev, theme: prev.theme === "dark" ? "light" : "dark" }));
+  function handleSelectTheme(nextTheme: AppSettings["theme"]) {
+    setSettings((prev) => ({ ...prev, theme: nextTheme }));
   }
 
   function handleUpdateCategoryPath(cat: string, folder: string) {
@@ -371,7 +376,7 @@ export default function App() {
         onGlobalLimitChange={setGlobalLimit}
         onApplyGlobalLimit={() => applyGlobalLimit(globalLimit)}
         onSearchChange={setSearch}
-        onToggleTheme={toggleTheme}
+        onSelectTheme={handleSelectTheme}
         onOpenAdd={() => {
           setDroppedUrl("");
           setAddOpen(true);
@@ -389,6 +394,7 @@ export default function App() {
         onRefreshList={refreshList}
         onOpenSettings={() => setSetupOpen(true)}
         onOpenSupport={() => setSupportOpen(true)}
+        onOpenPlugin={(id) => setActivePluginId(id)}
         onNotify={showToast}
       />
 
@@ -466,7 +472,9 @@ export default function App() {
         <div className="status-right">
           <span>Active: {counts.downloading}</span>
           <span>Completed: {counts.completed}</span>
-          <span className="mono">Speed: {formatBytes(totalSpeedBps)}/s</span>
+          <span className={`mono ${counts.downloading > 0 ? "status-speed-live" : ""}`}>
+            Speed: {formatBytes(totalSpeedBps)}/s
+          </span>
         </div>
       </footer>
 
@@ -653,7 +661,7 @@ export default function App() {
                   className="btn small"
                   onClick={async () => {
                     try {
-                      const picked = await defaultMediaService.pickFolder();
+                      const picked = await services.media.pickFolder();
                       if (picked) setDirDraft(picked);
                     } catch {
                       showToast("Could not open folder picker — paste a path manually", true);
@@ -683,6 +691,21 @@ export default function App() {
           </form>
         </div>
       )}
+
+      {activePluginId &&
+        (() => {
+          const plugin = FEATURE_PLUGINS.find((p) => p.id === activePluginId);
+          return plugin
+            ? plugin.renderModal({
+                settings,
+                gateway: services.gateway,
+                media: services.media,
+                notify: showToast,
+                refreshList,
+                close: () => setActivePluginId(null),
+              })
+            : null;
+        })()}
 
       {toast && (
         <div className={`toast ${toast.isError ? "error" : ""}`}>

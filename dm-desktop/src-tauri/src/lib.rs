@@ -1,5 +1,6 @@
 mod media_provider;
 mod os_platform;
+mod proto_ipc;
 mod updater;
 
 use media_provider::{
@@ -22,7 +23,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, WindowEvent,
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(unix)]
 use os_platform::socket_path;
@@ -93,34 +94,11 @@ fn ensure_sidecars_running(app: &AppHandle) {
     }
 }
 
-async fn send_rpc_over_stream<IO>(mut stream: IO, payload: Value) -> Result<Value, String>
+async fn send_rpc_over_stream<IO>(stream: IO, payload: Value) -> Result<Value, String>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    line.push('\n');
-    stream
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    stream.flush().await.map_err(|e| e.to_string())?;
-
-    let mut reader = BufReader::new(stream);
-    let mut resp = String::new();
-    reader
-        .read_line(&mut resp)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let parsed: Value = serde_json::from_str(&resp).map_err(|e| e.to_string())?;
-    if parsed.get("type").and_then(|v| v.as_str()) == Some("error") {
-        let msg = parsed
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown daemon error");
-        return Err(msg.to_string());
-    }
-    Ok(parsed)
+    proto_ipc::send_proto_rpc(stream, payload).await
 }
 
 async fn rpc_call(payload: Value) -> Result<Value, String> {
@@ -140,6 +118,16 @@ async fn rpc_call(payload: Value) -> Result<Value, String> {
             .map_err(|e| format!("Daemon offline ({}): {}", WINDOWS_PIPE_NAME, e))?;
         send_rpc_over_stream(client, payload).await
     }
+}
+
+#[tauri::command]
+async fn call_service(method: String, payload: Option<Value>) -> Result<Value, String> {
+    let mut obj = match payload {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    obj.insert("method".to_string(), Value::String(method));
+    rpc_call(Value::Object(obj)).await
 }
 
 #[tauri::command]
@@ -343,34 +331,7 @@ async fn consume_progress_stream<IO>(app: &AppHandle, stream: IO)
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    if write_half
-        .write_all(b"{\"method\":\"subscribe\"}\n")
-        .await
-        .is_err()
-    {
-        return;
-    }
-    if write_half.flush().await.is_err() {
-        return;
-    }
-
-    let _ = app.emit("dm-daemon-status", true);
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                    if val.get("type").and_then(|v| v.as_str()) == Some("progress") {
-                        let _ = app.emit("dm-progress", val);
-                    }
-                }
-            }
-        }
-    }
+    proto_ipc::consume_proto_progress_stream(app, stream).await;
 }
 
 fn start_progress_listener(app: AppHandle) {
@@ -609,6 +570,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            call_service,
             get_service_health,
             install_browser_bridge,
             get_autostart,

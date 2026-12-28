@@ -6,8 +6,29 @@ export interface SiteLogin {
   password: string;
 }
 
+export type AppTheme = "dark" | "light" | "amoled" | "cyber" | "nord" | "emerald";
+
+export interface ThemeOption {
+  id: AppTheme;
+  label: string;
+  bg: string;
+  panel: string;
+  accent: string;
+}
+
+export const THEME_OPTIONS: ThemeOption[] = [
+  { id: "dark", label: "Midnight", bg: "#0b0f17", panel: "#182233", accent: "#3b82f6" },
+  { id: "light", label: "Daylight", bg: "#f3f6fb", panel: "#ffffff", accent: "#2563eb" },
+  { id: "amoled", label: "AMOLED Pitch", bg: "#000000", panel: "#0d1117", accent: "#38bdf8" },
+  { id: "cyber", label: "Cyber Neon", bg: "#0d0618", panel: "#1a0e2e", accent: "#e879f9" },
+  { id: "nord", label: "Nord Arctic", bg: "#2e3440", panel: "#3b4252", accent: "#88c0d0" },
+  { id: "emerald", label: "Emerald", bg: "#06140f", panel: "#0d2119", accent: "#10b981" },
+];
+
+const VALID_THEMES = new Set<string>(THEME_OPTIONS.map((t) => t.id));
+
 export interface AppSettings {
-  theme: "dark" | "light";
+  theme: AppTheme;
   defaultConnections: number;
   defaultSpeedLimit: number;
   defaultDownloadDir: string;
@@ -213,6 +234,7 @@ export function loadSettings(): AppSettings {
     const merged: AppSettings = {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      theme: VALID_THEMES.has(String(parsed.theme)) ? (parsed.theme as AppTheme) : "dark",
       categoryPaths: normalizeCategoryPaths(parsed.categoryPaths),
       browsers: {
         ...DEFAULT_SETTINGS.browsers,
