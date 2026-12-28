@@ -347,6 +347,18 @@ impl Database {
             params![download_id],
         )?;
         conn.execute("DELETE FROM downloads WHERE id = ?1", params![download_id])?;
+
+        // Reset IDs back to #1 when the download list becomes completely empty
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM downloads", [], |row| row.get(0))
+            .unwrap_or(1);
+        if remaining == 0 {
+            let _ = conn.execute(
+                "DELETE FROM sqlite_sequence WHERE name IN ('downloads', 'segments')",
+                [],
+            );
+        }
+        
         Ok((main_path, child_paths))
     }
 
